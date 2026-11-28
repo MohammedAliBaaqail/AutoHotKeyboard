@@ -159,14 +159,6 @@
           <button class="neumorphic-btn btn-chip btn-scan-ss-item ${isScanning ? 'is-scanning' : ''}" style="${isScanning ? 'color:#ef4444; font-weight:700;' : ''}" title="${isScanning ? 'Scanning active • Click or press ' + (item.trigger || 'shortcut') + ' to Stop' : 'Start scan (or press ' + (item.trigger || 'shortcut') + ')'}">
             ${isScanning ? '<span class="ss-running-dot" style="background:#ef4444; margin-right:4px;"></span> Stop Scan' : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12" style="margin-right:4px;"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg><span>Start Scan</span>'}
           </button>
-          <button class="neumorphic-btn btn-chip btn-test-ss-item ${isRunning ? 'running' : ''}" title="${isRunning ? 'Currently executing' : 'Test scan this trigger now'}" style="padding:4px 10px; font-size:11px;">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12" style="margin-right:4px;">
-              <circle cx="12" cy="12" r="3"></circle>
-              <path d="M3 7V5a2 2 0 0 1 2-2h2"></path>
-              <path d="M17 3h2a2 2 0 0 1 2 2v2"></path>
-            </svg>
-            <span>${isRunning ? 'Triggered!' : 'Test'}</span>
-          </button>
           <button class="card-btn btn-edit btn-edit-ss" title="Edit Visual Trigger" data-id="${item.id}">
             <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px; height:14px;">
               <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
@@ -192,26 +184,6 @@
           btnScan.addEventListener('click', (e) => {
             e.stopPropagation();
             sendToAhk('toggleScreenScannerItem', { id: item.id });
-          });
-        }
-
-        // Event: Test Scan single item
-        const btnTest = card.querySelector('.btn-test-ss-item');
-        if (btnTest) {
-          btnTest.addEventListener('click', (e) => {
-            e.stopPropagation();
-            card.classList.add('is-running');
-            btnTest.innerHTML = '<span>Scanning...</span>';
-            btnTest.disabled = true;
-            sendToAhk('testScreenScan', { item: item });
-            showToast(`Testing trigger "${item.name}"...`, 'info');
-            setTimeout(() => {
-              btnTest.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12" style="margin-right:4px;"><circle cx="12" cy="12" r="3"></circle><path d="M3 7V5a2 2 0 0 1 2-2h2"></path><path d="M17 3h2a2 2 0 0 1 2 2v2"></path></svg><span>Test</span>`;
-              btnTest.disabled = false;
-              if (!activeRunningScreenTriggers.has(item.id)) {
-                card.classList.remove('is-running');
-              }
-            }, 1400);
           });
         }
 

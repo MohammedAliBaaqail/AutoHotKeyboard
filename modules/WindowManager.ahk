@@ -794,9 +794,30 @@ TriggerSleepOrHibernate() {
         return
     }
 
-    ; If countdown is already ticking, pressing Win+S again cancels it
+    ; Immediate guard: if Shift, Ctrl, or Alt is physically held down, abort immediately!
+    ; Prevents accidental triggers from combinations like Win+Shift+S (Snipping Tool)
+    if GetKeyState("Shift", "P") || GetKeyState("Ctrl", "P") || GetKeyState("Alt", "P") {
+        return
+    }
+
+    ; If countdown is already ticking, pressing the shortcut again cancels it
     if (g_SleepTimerActive) {
         CancelSleepTimer("Sleep timer cancelled by user.")
+        return
+    }
+
+    ; Wait for key release so the shortcut only activates after the user intentionally pressed and released Win+S,
+    ; not if they pressed Win then s then Shift (e.g. for screenshot).
+    rawSleep := (wm.Has("sleepHotkey") && Trim(wm["sleepHotkey"]) != "") ? Trim(wm["sleepHotkey"]) : "s"
+    cleanKey := RegExReplace(rawSleep, "^[\*\#\^\!\+\$\~]+", "")
+    baseKey := (cleanKey != "") ? cleanKey : "s"
+    try KeyWait(baseKey, "T1.5")
+
+    ; If Shift, Ctrl, or Alt was pressed while held or upon release, abort and trigger Snipping Tool if Shift was pressed
+    if GetKeyState("Shift", "P") || GetKeyState("Ctrl", "P") || GetKeyState("Alt", "P") {
+        if GetKeyState("Shift", "P") {
+            try SendInput("#+{s}")
+        }
         return
     }
 

@@ -147,23 +147,30 @@ RegisterUniversalHotkey(rawHk, callback) {
     }
 
     ; Standard Hotkey registration
-    ; If hotkey uses the Windows key (#), prepend * and $ to force low-level hook (WH_KEYBOARD_LL) so it completely consumes and suppresses native Windows shell actions (e.g. *$#d overrides Show Desktop)
     if InStr(ahkHk, "#") {
-        safeHk := InStr(ahkHk, "*") ? ahkHk : "*" . ahkHk
-        if (!InStr(safeHk, "$"))
-            safeHk := "$" . safeHk
+        ; Use hook ($) to intercept Windows key. If user did not specify wildcard (*), do not force wildcard (*) so extra modifiers like Shift in Win+Shift+S are not caught
+        safeHk := InStr(ahkHk, "$") ? ahkHk : "$" . ahkHk
 
         ; Also register explicit LWin & <key> and RWin & <key> custom combinations for 100% suppression of Windows shell shortcuts
         cleanKey := StrLower(RegExReplace(ahkHk, "[\*\#\$~]+", ""))
         if (cleanKey != "") {
+            ; Guard custom combination so it only executes when extra modifiers (Shift, Ctrl, Alt) are not pressed
+            guardedCallback := (*) => {
+                hasShift := InStr(ahkHk, "+") || InStr(ahkHk, "<+") || InStr(ahkHk, ">+")
+                hasCtrl := InStr(ahkHk, "^") || InStr(ahkHk, "<^") || InStr(ahkHk, ">^")
+                hasAlt := InStr(ahkHk, "!") || InStr(ahkHk, "<!") || InStr(ahkHk, ">!")
+                if (!hasShift && GetKeyState("Shift", "P")) || (!hasCtrl && GetKeyState("Ctrl", "P")) || (!hasAlt && GetKeyState("Alt", "P"))
+                    return
+                callback()
+            }
             try {
                 HotIf()
-                Hotkey("LWin & " . cleanKey, callback, "On")
+                Hotkey("LWin & " . cleanKey, guardedCallback, "On")
                 g_ActiveHotkeys.Push("LWin & " . cleanKey)
             }
             try {
                 HotIf()
-                Hotkey("RWin & " . cleanKey, callback, "On")
+                Hotkey("RWin & " . cleanKey, guardedCallback, "On")
                 g_ActiveHotkeys.Push("RWin & " . cleanKey)
             }
         }
@@ -288,6 +295,10 @@ DisableSystemKeyBlock() {
 
 HandleBlockedSysKey(hk) {
     global g_Wv, g_MainGui
+    ; If extra modifiers like Shift, Ctrl, or Alt are pressed, do not block (e.g. allow Win+Shift+S for Snipping Tool)
+    if GetKeyState("Shift", "P") || GetKeyState("Ctrl", "P") || GetKeyState("Alt", "P") {
+        return
+    }
     static lastKey := ""
     static lastTick := 0
 
