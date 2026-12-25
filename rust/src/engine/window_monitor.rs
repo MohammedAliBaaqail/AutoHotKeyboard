@@ -4,22 +4,27 @@ use crossbeam_channel::Sender;
 use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WindowFromPoint, GA_ROOT,
+    DispatchMessageW, EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    KillTimer, PostThreadMessageW, SetTimer, TranslateMessage, WindowFromPoint,
+    EVENT_SYSTEM_FOREGROUND, GA_ROOT, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+    WM_TIMER,
 };
+
+const HOVER_CHECK_MS: u32 = 80;
 
 #[derive(Debug, Clone)]
 pub struct ProfileMatchRule {
@@ -42,110 +47,198 @@ pub struct RunningAppInfo {
 pub struct MonitorSharedState {
     pub enabled: AtomicBool,
     pub profile_locked: AtomicBool,
+    pub switch_on_hover_all: AtomicBool,
     pub shutdown: AtomicBool,
     pub own_pid: u32,
     pub rules: RwLock<Vec<ProfileMatchRule>>,
     pub active_profile: RwLock<String>,
+    pub thread_id: AtomicU32,
 }
+
+struct MonitorGlobal {
+    shared: Arc<MonitorSharedState>,
+    event_tx: Sender<EngineEvent>,
+}
+
+static MONITOR_GLOBAL: OnceLock<MonitorGlobal> = OnceLock::new();
 
 pub fn spawn_window_monitor(
     shared: Arc<MonitorSharedState>,
     event_tx: Sender<EngineEvent>,
 ) -> std::thread::JoinHandle<()> {
+    let _ = MONITOR_GLOBAL.set(MonitorGlobal {
+        shared: shared.clone(),
+        event_tx,
+    });
+
     std::thread::Builder::new()
         .name("ahk-winmon".into())
-        .spawn(move || {
-            unsafe {
-                let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        .spawn(move || unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            shared.thread_id.store(GetCurrentThreadId(), Ordering::Release);
+
+            // Event-driven foreground tracking (instant on click / Alt+Tab)
+            let hook: HWINEVENTHOOK = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+
+            evaluate_window_state();
+
+            let timer_id = SetTimer(None, 0, HOVER_CHECK_MS, None);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if shared.shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                if timer_id != 0 && msg.message == WM_TIMER && msg.wParam.0 == timer_id {
+                    evaluate_window_state();
+                    continue;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            while !shared.shutdown.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(90));
-                if shared.shutdown.load(Ordering::Relaxed)
-                    || !shared.enabled.load(Ordering::Relaxed)
-                    || shared.profile_locked.load(Ordering::Relaxed)
-                {
-                    continue;
-                }
 
-                let rules = shared.rules.read().clone();
-                if rules.is_empty() {
-                    continue;
-                }
-
-                let has_hover = rules
-                    .iter()
-                    .any(|r| r.switch_trigger_enabled && r.switch_on_hover);
-
-                let mut matched: Option<(String, String)> = None;
-
-                // 1. Hover detection (kernel WindowFromPoint + GA_ROOT + UWP unwrap)
-                if has_hover {
-                    if let Some((hwnd, class_name, proc_name, pid)) = window_under_cursor() {
-                        if pid != shared.own_pid && !is_ignored_proc(&proc_name) {
-                            if is_shell_surface(&class_name) {
-                                if default_hover_enabled(&rules) {
-                                    matched = Some(("Default".to_string(), proc_name));
-                                }
-                            } else {
-                                let effective_proc =
-                                    if proc_name.eq_ignore_ascii_case("applicationframehost.exe") {
-                                        unwrap_uwp_child_proc(hwnd).unwrap_or(proc_name)
-                                    } else {
-                                        proc_name
-                                    };
-                                if let Some(prof) =
-                                    match_profile_for_proc(&rules, &effective_proc, MatchMode::Hover)
-                                {
-                                    matched = Some((prof, effective_proc));
-                                } else if match_profile_for_proc(
-                                    &rules,
-                                    &effective_proc,
-                                    MatchMode::Any,
-                                )
-                                .is_none()
-                                    && default_hover_enabled(&rules)
-                                {
-                                    matched = Some(("Default".to_string(), effective_proc));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 2. Focus detection fallback
-                if matched.is_none() {
-                    if let Some((hwnd, proc_name, pid)) = foreground_window_info() {
-                        if pid != shared.own_pid && !is_ignored_proc(&proc_name) {
-                            let effective_proc =
-                                if proc_name.eq_ignore_ascii_case("applicationframehost.exe") {
-                                    unwrap_uwp_child_proc(hwnd).unwrap_or(proc_name)
-                                } else {
-                                    proc_name
-                                };
-                            if let Some(prof) =
-                                match_profile_for_proc(&rules, &effective_proc, MatchMode::Focus)
-                            {
-                                matched = Some((prof, effective_proc));
-                            } else if default_focus_enabled(&rules) {
-                                matched = Some(("Default".to_string(), effective_proc));
-                            }
-                        }
-                    }
-                }
-
-                if let Some((target_prof, trigger_exe)) = matched {
-                    let current = shared.active_profile.read().clone();
-                    if target_prof != current && rules.iter().any(|r| r.key == target_prof) {
-                        *shared.active_profile.write() = target_prof.clone();
-                        let _ = event_tx.send(EngineEvent::ProfileSwitchRequested {
-                            profile_name: target_prof,
-                            trigger_exe,
-                        });
-                    }
-                }
+            if timer_id != 0 {
+                let _ = KillTimer(None, timer_id);
+            }
+            if !hook.0.is_null() {
+                let _ = UnhookWinEvent(hook);
             }
         })
         .expect("spawn ahk-winmon thread")
+}
+
+pub fn stop_window_monitor(shared: &MonitorSharedState) {
+    shared.shutdown.store(true, Ordering::Relaxed);
+    let tid = shared.thread_id.load(Ordering::Acquire);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event == EVENT_SYSTEM_FOREGROUND && !hwnd.0.is_null() {
+        evaluate_window_state();
+    }
+}
+
+/// Unified window monitor matching OBM-AHK's `evaluate_window_state()`:
+/// 1. Native `WindowFromPoint` + `GetAncestor(GA_ROOT)` (Per-Monitor V2 DPI aware).
+/// 2. Hovering over our own app window keeps the active profile stable.
+/// 3. Hovering over the Taskbar or Desktop wallpaper switches to `Default`.
+/// 4. When `switch_on_hover_all` is ON: cursor hover forcefully overrides ALL profiles.
+/// 5. When `switch_on_hover_all` is OFF: checks per-profile `switch_on_hover` first, then falls back
+///    to the focused foreground window so you never get stuck on a hovered profile.
+fn evaluate_window_state() {
+    let Some(global) = MONITOR_GLOBAL.get() else {
+        return;
+    };
+    let shared = &global.shared;
+    if shared.shutdown.load(Ordering::Relaxed)
+        || !shared.enabled.load(Ordering::Relaxed)
+        || shared.profile_locked.load(Ordering::Relaxed)
+    {
+        return;
+    }
+
+    let rules = shared.rules.read().clone();
+    if rules.is_empty() {
+        return;
+    }
+
+    let force_hover_all = shared.switch_on_hover_all.load(Ordering::Relaxed);
+    let has_any_hover = rules
+        .iter()
+        .any(|r| r.switch_trigger_enabled && r.switch_on_hover);
+    let need_hover = force_hover_all || has_any_hover;
+
+    let mut matched: Option<(String, String)> = None;
+    let mut hovering_own_app = false;
+
+    // 1. Hover detection
+    if need_hover {
+        if let Some((hwnd, class_name, proc_name, pid)) = window_under_cursor() {
+            if pid == shared.own_pid || is_own_app_proc(&proc_name) {
+                // Keep active profile stable while interacting with AutoHotKeyboard UI
+                hovering_own_app = true;
+            } else if is_taskbar_or_desktop(&proc_name, &class_name) {
+                if force_hover_all || default_hover_enabled(&rules) {
+                    matched = Some(("Default".to_string(), format!("{class_name} (taskbar/desktop)")));
+                }
+            } else if !is_ignored_shell_proc(&proc_name) {
+                let effective_proc = if proc_name.eq_ignore_ascii_case("applicationframehost.exe") {
+                    unwrap_uwp_child_proc(hwnd).unwrap_or(proc_name)
+                } else {
+                    proc_name
+                };
+                if force_hover_all {
+                    let prof = match_profile_for_proc(&rules, &effective_proc, MatchMode::Any)
+                        .unwrap_or_else(|| "Default".to_string());
+                    matched = Some((prof, format!("{effective_proc} (global hover)")));
+                } else if let Some(prof) =
+                    match_profile_for_proc(&rules, &effective_proc, MatchMode::Hover)
+                {
+                    matched = Some((prof, format!("{effective_proc} (hover)")));
+                } else if default_hover_enabled(&rules)
+                    && match_profile_for_proc(&rules, &effective_proc, MatchMode::Any).is_none()
+                {
+                    matched = Some(("Default".to_string(), format!("{effective_proc} (default hover)")));
+                }
+            }
+        } else if force_hover_all {
+            matched = Some(("Default".to_string(), "Desktop (global hover)".to_string()));
+        }
+    }
+
+    // 2. Focus fallback (when not hovering own app and not forced by global hover)
+    if matched.is_none() && !hovering_own_app && !force_hover_all {
+        if let Some((hwnd, proc_name, pid)) = foreground_window_info() {
+            if pid != shared.own_pid
+                && !is_own_app_proc(&proc_name)
+                && !is_ignored_shell_proc(&proc_name)
+            {
+                let effective_proc = if proc_name.eq_ignore_ascii_case("applicationframehost.exe") {
+                    unwrap_uwp_child_proc(hwnd).unwrap_or(proc_name)
+                } else {
+                    proc_name
+                };
+                if let Some(prof) =
+                    match_profile_for_proc(&rules, &effective_proc, MatchMode::Focus)
+                {
+                    matched = Some((prof, effective_proc));
+                } else if default_focus_enabled(&rules) {
+                    matched = Some(("Default".to_string(), effective_proc));
+                }
+            }
+        }
+    }
+
+    if let Some((target_prof, trigger_exe)) = matched {
+        let current = shared.active_profile.read().clone();
+        if target_prof != current && rules.iter().any(|r| r.key == target_prof) {
+            *shared.active_profile.write() = target_prof.clone();
+            let _ = global.event_tx.send(EngineEvent::ProfileSwitchRequested {
+                profile_name: target_prof,
+                trigger_exe,
+            });
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -212,24 +305,34 @@ fn match_profile_for_proc(
     None
 }
 
-fn is_shell_surface(class_name: &str) -> bool {
-    matches!(
-        class_name,
-        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
-    )
+fn is_taskbar_or_desktop(proc_name: &str, win_class: &str) -> bool {
+    if matches!(
+        win_class,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Progman"
+            | "WorkerW"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+    ) {
+        return true;
+    }
+    proc_name.eq_ignore_ascii_case("explorer.exe") && win_class != "CabinetWClass"
 }
 
-fn is_ignored_proc(proc_name: &str) -> bool {
+fn is_own_app_proc(proc_name: &str) -> bool {
     let low = proc_name.to_ascii_lowercase();
     matches!(
         low.as_str(),
-        "autohotkeyboard.exe"
-            | "autohotkey64.exe"
-            | "autohotkey32.exe"
-            | "msedgewebview2.exe"
-            | "searchhost.exe"
-            | "startmenuexperiencehost.exe"
-            | "shellexperiencehost.exe"
+        "autohotkeyboard.exe" | "autohotkey64.exe" | "autohotkey32.exe" | "msedgewebview2.exe"
+    )
+}
+
+fn is_ignored_shell_proc(proc_name: &str) -> bool {
+    let low = proc_name.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "searchhost.exe" | "startmenuexperiencehost.exe" | "shellexperiencehost.exe"
     )
 }
 
@@ -384,7 +487,8 @@ unsafe extern "system" fn enum_running_windows(hwnd: HWND, lparam: LPARAM) -> BO
         }
     }
     let low = exe_name.to_ascii_lowercase();
-    if is_ignored_proc(&low)
+    if is_own_app_proc(&low)
+        || is_ignored_shell_proc(&low)
         || matches!(
             low.as_str(),
             "explorer.exe" | "applicationframehost.exe" | "systemsettings.exe" | "lockapp.exe"

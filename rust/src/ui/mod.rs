@@ -4,6 +4,7 @@ pub mod folder_creator;
 pub mod gestures_corners;
 pub mod key_remapper;
 pub mod macro_recorder;
+pub mod options_modal;
 pub mod profiles_modal;
 pub mod radial_menu;
 pub mod screen_scanner;
@@ -28,6 +29,7 @@ use egui::{
 use folder_creator::{render_folder_creator, FolderCreatorAction, FolderCreatorUiState};
 use key_remapper::{render_key_remapper, KeyRemapperAction, KeyRemapperUiState, RemapCaptureTarget};
 use macro_recorder::{render_macro_recorder, MacroRecorderAction, MacroRecorderUiState};
+use options_modal::{render_options_modal, OptionsModalAction};
 use profiles_modal::{
     render_create_profile, render_profile_settings, CreateProfileState, ProfileModalAction,
     ProfileSettingsState,
@@ -71,6 +73,7 @@ enum ActiveCapture {
 enum ModalView {
     None,
     ThemeStudio,
+    Options,
     CreateProfile(CreateProfileState),
     ProfileSettings(ProfileSettingsState),
 }
@@ -503,6 +506,18 @@ impl eframe::App for AutoHotKeyboardApp {
                         }
                         return;
                     }
+                    ModalView::Options => {
+                        match render_options_modal(ui, &theme, &mut self.config) {
+                            OptionsModalAction::None => {}
+                            OptionsModalAction::Changed => {
+                                self.save_and_sync();
+                            }
+                            OptionsModalAction::Close => {
+                                self.modal = ModalView::None;
+                            }
+                        }
+                        return;
+                    }
                     ModalView::CreateProfile(_) => {
                         let icons_dir = self.icons_dir();
                         let mut st = match std::mem::replace(&mut self.modal, ModalView::None) {
@@ -676,7 +691,7 @@ impl AutoHotKeyboardApp {
             );
 
             // 3. Profile Ribbon Inset Well
-            let right_controls_w = 180.0;
+            let right_controls_w = 224.0;
             let well_w = (ui.available_width() - right_controls_w).max(260.0);
             let (well_r, _) = ui.allocate_exact_size(Vec2::new(well_w, 44.0), Sense::hover());
             draw_neu_inset(ui.painter(), well_r, theme.radius_btn, NeuElevation::Sm, theme, false);
@@ -882,6 +897,12 @@ impl AutoHotKeyboardApp {
                     self.theme_studio.sync_hex_fields(&self.config.theme);
                     self.modal = ModalView::ThemeStudio;
                 }
+                if neu_icon_button(ui, theme, Vec2::splat(36.0), false, draw_gear_icon)
+                    .on_hover_text("Options (Hide / Disable Modules)")
+                    .clicked()
+                {
+                    self.modal = ModalView::Options;
+                }
             });
         });
 
@@ -944,6 +965,9 @@ impl AutoHotKeyboardApp {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for &(tab_id, tab_label) in CATEGORY_TABS {
+                        if self.config.is_module_hidden(tab_id) {
+                            continue;
+                        }
                         let active = self.config.active_tab == tab_id;
                         let galley = ui.painter().layout_no_wrap(
                             tab_label.to_string(),
@@ -986,6 +1010,14 @@ impl AutoHotKeyboardApp {
     }
 
     fn render_active_tab(&mut self, ui: &mut Ui, theme: &NeuTheme) {
+        if self.config.is_module_hidden(&self.config.active_tab) {
+            if let Some(&(first_visible, _)) = CATEGORY_TABS
+                .iter()
+                .find(|(id, _)| !self.config.is_module_hidden(id))
+            {
+                self.config.active_tab = first_visible.to_string();
+            }
+        }
         let full = ui.available_rect_before_wrap().shrink2(Vec2::new(18.0, 8.0));
         let mut content = ui.new_child(egui::UiBuilder::new().max_rect(full));
 

@@ -398,7 +398,6 @@ pub fn switch_virtual_desktop(dir: i32) -> Option<String> {
         caps: false,
         vk,
     });
-    play_beep_async(750, 35);
     Some(if dir > 0 {
         "Virtual Desktop: Next (→)".into()
     } else {

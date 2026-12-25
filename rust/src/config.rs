@@ -1257,6 +1257,10 @@ pub struct AppConfig {
     pub enabled: Value,
     #[serde(default = "default_zero_val")]
     pub profile_locked: Value,
+    #[serde(default = "default_zero_val")]
+    pub switch_on_hover_all: Value,
+    #[serde(default)]
+    pub hidden_modules: Vec<String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, Value>,
     #[serde(default)]
@@ -1307,6 +1311,8 @@ impl Default for AppConfig {
             active_tab: default_tab(),
             enabled: Value::from(default_one()),
             profile_locked: Value::from(0),
+            switch_on_hover_all: Value::from(0),
+            hidden_modules: Vec::new(),
             profiles,
             theme: ThemeConfig::default(),
             text_expander: TextExpanderSection::default(),
@@ -1401,6 +1407,72 @@ impl AppConfig {
 
     pub fn set_profile_locked(&mut self, locked: bool) {
         self.profile_locked = Value::from(if locked { 1 } else { 0 });
+    }
+
+    pub fn is_switch_on_hover_all(&self) -> bool {
+        value_to_bool(&self.switch_on_hover_all, false)
+    }
+
+    pub fn set_switch_on_hover_all(&mut self, on: bool) {
+        self.switch_on_hover_all = Value::from(if on { 1 } else { 0 });
+    }
+
+    pub fn is_module_hidden(&self, id: &str) -> bool {
+        self.hidden_modules.iter().any(|m| m == id)
+    }
+
+    pub fn show_all_modules(&mut self) {
+        self.hidden_modules.clear();
+    }
+
+    pub fn set_module_hidden(&mut self, id: &str, hidden: bool) {
+        if hidden {
+            if !self.is_module_hidden(id) {
+                self.hidden_modules.push(id.to_string());
+            }
+            self.disable_module(id);
+            if self.active_tab == id {
+                const ORDER: &[&str] = &[
+                    "textExpander",
+                    "keyRemapper",
+                    "systemTools",
+                    "mouseGestures",
+                    "radialMenu",
+                    "appLauncher",
+                    "folderCreator",
+                    "autoClicker",
+                    "macroRecorder",
+                    "screenScanner",
+                ];
+                if let Some(next) = ORDER.iter().find(|m| !self.is_module_hidden(m)) {
+                    self.active_tab = (*next).to_string();
+                }
+            }
+        } else {
+            self.hidden_modules.retain(|m| m != id);
+        }
+    }
+
+    fn disable_module(&mut self, id: &str) {
+        let zero = Value::from(0);
+        match id {
+            "textExpander" => self.text_expander.enabled = zero,
+            "keyRemapper" => self.key_remapper.enabled = zero,
+            "systemTools" => self.window_manager.enabled = zero,
+            "mouseGestures" => {
+                self.mouse_gestures.corners_enabled = Value::from(0);
+                self.mouse_gestures.gestures_enabled = Value::from(0);
+                self.mouse_gestures.wheel_gesture_enabled = Value::from(0);
+                self.mouse_gestures.rocker_enabled = Value::from(0);
+            }
+            "radialMenu" => self.radial_menu.enabled = zero,
+            "appLauncher" => self.app_launcher.enabled = zero,
+            "folderCreator" => self.folder_creator.enabled = zero,
+            "autoClicker" => self.auto_clicker.enabled = zero,
+            "macroRecorder" => self.macro_recorder.enabled = zero,
+            "screenScanner" => self.screen_scanner.enabled = zero,
+            _ => {}
+        }
     }
 
     pub fn sync_active_profile_from_map(&mut self) {
@@ -2004,5 +2076,37 @@ mod tests {
             .find(|i| i.id == "te-forced")
             .unwrap();
         assert!(!def_forced.is_enabled());
+    }
+
+    #[test]
+    fn hiding_module_disables_it_and_moves_active_tab() {
+        let mut cfg = AppConfig::default();
+        cfg.active_tab = "radialMenu".into();
+        cfg.radial_menu.enabled = Value::from(1);
+        cfg.folder_creator.enabled = Value::from(1);
+        cfg.mouse_gestures.corners_enabled = Value::from(1);
+        cfg.mouse_gestures.gestures_enabled = Value::from(1);
+
+        cfg.set_module_hidden("radialMenu", true);
+        assert!(cfg.is_module_hidden("radialMenu"));
+        assert!(!cfg.radial_menu.is_enabled());
+        assert_ne!(cfg.active_tab, "radialMenu");
+
+        cfg.set_module_hidden("folderCreator", true);
+        assert!(cfg.is_module_hidden("folderCreator"));
+        assert!(!cfg.folder_creator.is_enabled());
+
+        cfg.set_module_hidden("mouseGestures", true);
+        assert!(cfg.is_module_hidden("mouseGestures"));
+        assert!(!cfg.mouse_gestures.are_corners_enabled());
+        assert!(!cfg.mouse_gestures.are_gestures_enabled());
+
+        cfg.set_module_hidden("radialMenu", false);
+        assert!(!cfg.is_module_hidden("radialMenu"));
+        // Stays disabled until user explicitly re-enables it
+        assert!(!cfg.radial_menu.is_enabled());
+
+        cfg.show_all_modules();
+        assert!(cfg.hidden_modules.is_empty());
     }
 }

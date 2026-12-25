@@ -36,7 +36,7 @@ use crate::engine::system_tools::{
 };
 use crate::engine::tray_osd::{spawn_tray_and_osd, OsdRequest, TrayOsdHandle};
 use crate::engine::window_monitor::{
-    spawn_window_monitor, MonitorSharedState, ProfileMatchRule,
+    spawn_window_monitor, stop_window_monitor, MonitorSharedState, ProfileMatchRule,
 };
 use crate::theme::NeuTheme;
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -336,10 +336,12 @@ impl AutomationEngine {
         let monitor_state = Arc::new(MonitorSharedState {
             enabled: AtomicBool::new(config.is_enabled()),
             profile_locked: AtomicBool::new(config.is_profile_locked()),
+            switch_on_hover_all: AtomicBool::new(config.is_switch_on_hover_all()),
             shutdown: AtomicBool::new(false),
             own_pid,
             rules: RwLock::new(compile_profile_rules(config)),
             active_profile: RwLock::new(config.active_profile.clone()),
+            thread_id: AtomicU32::new(0),
         });
 
         let hot_corner_state = Arc::new(HotCornerState {
@@ -478,6 +480,9 @@ impl AutomationEngine {
         self.enabled.store(en, Ordering::Relaxed);
         self.monitor_state.enabled.store(en, Ordering::Relaxed);
         self.monitor_state.profile_locked.store(locked, Ordering::Relaxed);
+        self.monitor_state
+            .switch_on_hover_all
+            .store(config.is_switch_on_hover_all(), Ordering::Relaxed);
         *self.monitor_state.rules.write() = compile_profile_rules(config);
         *self.monitor_state.active_profile.write() = config.active_profile.clone();
         self.tray.sync_state(en, locked);
@@ -640,7 +645,7 @@ impl AutomationEngine {
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
         self.auto_clicker_running.store(false, Ordering::Relaxed);
-        self.monitor_state.shutdown.store(true, Ordering::Relaxed);
+        stop_window_monitor(&self.monitor_state);
         self.scanner.stop_all();
         let _ = self.action_tx.send(ActionCmd::StopAllMacroLoops);
         self.tray.shutdown();
