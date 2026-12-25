@@ -60,3 +60,26 @@ $RECYCLE.BIN/
 
 # Compiler Tools & Staging
 tools/compiler/
+
+# Rust build artifacts (rust/bin prebuilt Windows binary stays tracked)
+rust/target/
+
+# Legacy AutoHotkey v2 + WebView2 UI (kept locally only, not pushed to GitHub)
+/main.ahk
+/core/
+/modules/
+/lib/
+/ui/
+/installer/
+/tools/
+/scratch/
+/AutoHotKeyboard.exe
+/AutoHotKeyboard_Setup.exe
+/WebView2Loader.dll
+/Run-App.bat
+/build.bat
+/build.ps1
+/scratch_test_mbutton.ahk
+/test.ahk
+/test_apps.ahk
+/test_scan.ahk
