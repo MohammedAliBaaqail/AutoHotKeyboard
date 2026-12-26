@@ -1,11 +1,13 @@
 use crate::config::{next_unique_id, AppConfig, TextExpanderItem};
-use crate::theme::neu::{draw_neu_outset, neu_button, neu_icon_button, neu_text_input, neu_toggle_switch, NeuElevation};
+use crate::theme::neu::{
+    draw_neu_outset, neu_button, neu_icon_button, neu_text_input, neu_toggle_switch, NeuElevation,
+};
 use crate::theme::{with_alpha, NeuTheme};
 use crate::ui::widgets::{
     draw_copy_icon, draw_edit_icon, draw_trash_icon, neu_badge, neu_forced_button,
-    neu_multiline_input,
+    neu_module_enable_bar, neu_multiline_input,
 };
-use egui::{FontId, RichText, ScrollArea, Sense, Ui, Vec2};
+use egui::{CornerRadius, FontId, Key, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2};
 use serde_json::{Map, Value};
 
 #[derive(Default)]
@@ -20,6 +22,7 @@ pub struct TextExpanderUiState {
 pub enum TextExpanderAction {
     None,
     Changed,
+    ChangedWithToast(String),
     Toast(String),
 }
 
@@ -32,10 +35,18 @@ pub fn render_text_expander(
     let mut dirty = false;
     let mut toast: Option<String> = None;
 
-    // Input bar matching docs/screenshots/text-expander.png
+    // Module-level enable switch (prevents permanent lockout via Options modal)
+    let mut mod_on = config.text_expander.is_enabled();
+    if neu_module_enable_bar(ui, theme, "Text Expander", &mut mod_on) {
+        config.text_expander.enabled = Value::from(if mod_on { 1 } else { 0 });
+        dirty = true;
+    }
+    ui.add_space(8.0);
+
+    let mut submit = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
-        neu_text_input(
+        let trig_resp = neu_text_input(
             ui,
             theme,
             &mut st.trigger,
@@ -46,7 +57,7 @@ pub fn render_text_expander(
         let buttons_w = 198.0;
         let repl_w = (ui.available_width() - buttons_w).max(160.0);
         if !st.multiline {
-            neu_text_input(
+            let r = neu_text_input(
                 ui,
                 theme,
                 &mut st.replacement,
@@ -54,46 +65,29 @@ pub fn render_text_expander(
                 repl_w,
                 38.0,
             );
+            if (trig_resp.lost_focus() || r.lost_focus())
+                && ui.input(|i| i.key_pressed(Key::Enter))
+            {
+                submit = true;
+            }
         } else {
-            ui.allocate_exact_size(Vec2::new(repl_w, 38.0), Sense::hover());
+            ui.label(
+                RichText::new("Multiline snippet editor below ↓")
+                    .font(FontId::proportional(10.0))
+                    .color(theme.text_muted),
+            );
+            let used = 195.0;
+            if repl_w > used {
+                ui.add_space(repl_w - used);
+            }
         }
         if neu_button(ui, theme, "Multiline", st.multiline, Vec2::new(98.0, 38.0), 10.5).clicked()
         {
             st.multiline = !st.multiline;
         }
         let go_lbl = if st.editing_id.is_some() { "SAVE" } else { "GO" };
-        if neu_button(ui, theme, go_lbl, false, Vec2::new(72.0, 38.0), 11.5).clicked()
-            && !st.trigger.trim().is_empty()
-            && !st.replacement.is_empty()
-        {
-            let trig = st.trigger.trim().to_string();
-            let repl = st.replacement.clone();
-            if let Some(eid) = st.editing_id.take() {
-                if let Some(it) = config.text_expander.items.iter_mut().find(|i| i.id == eid) {
-                    it.input = trig;
-                    it.output = repl;
-                    it.set_multiline(st.multiline);
-                }
-                toast = Some("Snippet updated".into());
-            } else {
-                config.text_expander.items.insert(
-                    0,
-                    TextExpanderItem {
-                        id: next_unique_id("te"),
-                        input: trig,
-                        output: repl,
-                        multiline: Value::from(if st.multiline { 1 } else { 0 }),
-                        enabled: Value::from(1),
-                        forced_all_profiles: Value::from(0),
-                        extra: Map::new(),
-                    },
-                );
-                toast = Some("Snippet added".into());
-            }
-            st.trigger.clear();
-            st.replacement.clear();
-            st.multiline = false;
-            dirty = true;
+        if neu_button(ui, theme, go_lbl, false, Vec2::new(72.0, 38.0), 11.5).clicked() {
+            submit = true;
         }
     });
 
@@ -109,10 +103,63 @@ pub fn render_text_expander(
         );
     }
 
+    if submit {
+        let trig = st.trigger.trim().to_string();
+        let repl = st.replacement.clone();
+        if trig.is_empty() || repl.is_empty() {
+            toast = Some("Enter both trigger and replacement text".into());
+        } else {
+            let is_ml = st.multiline || repl.contains('\n');
+            if let Some(eid) = st.editing_id.take() {
+                if let Some(it) = config.text_expander.items.iter_mut().find(|i| i.id == eid) {
+                    it.input = trig;
+                    it.output = repl;
+                    it.set_multiline(is_ml);
+                    let updated = it.clone();
+                    config.update_item_across_profiles("textExpander", &updated, &eid);
+                }
+                toast = Some("Snippet updated".into());
+            } else if let Some(existing) = config
+                .text_expander
+                .items
+                .iter_mut()
+                .find(|i| i.input.eq_ignore_ascii_case(&trig))
+            {
+                // Update existing trigger in place instead of creating a dead duplicate
+                existing.input = trig;
+                existing.output = repl;
+                existing.set_multiline(is_ml);
+                existing.set_enabled(true);
+                let updated = existing.clone();
+                let eid = updated.id.clone();
+                config.update_item_across_profiles("textExpander", &updated, &eid);
+                toast = Some("Existing snippet updated".into());
+            } else {
+                let item = TextExpanderItem {
+                    id: next_unique_id("te"),
+                    input: trig,
+                    output: repl,
+                    multiline: Value::from(if is_ml { 1 } else { 0 }),
+                    enabled: Value::from(1),
+                    forced_all_profiles: Value::from(0),
+                    extra: Map::new(),
+                };
+                let nid = item.id.clone();
+                config.add_item_across_profiles("textExpander", &item, &nid);
+                config.text_expander.items.insert(0, item);
+                toast = Some("Snippet added".into());
+            }
+            st.trigger.clear();
+            st.replacement.clear();
+            st.multiline = false;
+            dirty = true;
+        }
+    }
+
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("Typing trigger replaces immediately anywhere in Windows")
+            RichText::new("Typing trigger replaces immediately anywhere in Windows (case-insensitive)")
                 .font(FontId::proportional(9.5))
                 .color(theme.text_muted),
         );
@@ -135,14 +182,7 @@ pub fn render_text_expander(
                 .strong(),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            neu_text_input(
-                ui,
-                theme,
-                &mut st.filter,
-                "Filter snippets...",
-                190.0,
-                30.0,
-            );
+            neu_text_input(ui, theme, &mut st.filter, "Filter snippets...", 190.0, 30.0);
         });
     });
     ui.add_space(12.0);
@@ -170,14 +210,32 @@ pub fn render_text_expander(
     ScrollArea::vertical()
         .id_salt("ahk_te_items_scroll")
         .show(ui, |ui| {
+            if visible.is_empty() {
+                ui.add_space(28.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(if config.text_expander.items.is_empty() {
+                            "No text expansions configured yet."
+                        } else {
+                            "No snippets match your filter."
+                        })
+                        .font(FontId::proportional(11.5))
+                        .color(theme.text_muted),
+                    );
+                });
+                return;
+            }
+
             let col_gap = 16.0;
             let card_w = ((ui.available_width() - col_gap) * 0.5).max(280.0);
             for pair in visible.chunks(2) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = col_gap;
                     for (orig_idx, item) in pair {
-                        let (card_r, _) =
-                            ui.allocate_exact_size(Vec2::new(card_w, 54.0), Sense::hover());
+                        let enabled = item.is_enabled();
+                        let is_editing = st.editing_id.as_deref() == Some(item.id.as_str());
+                        let (card_r, card_resp) =
+                            ui.allocate_exact_size(Vec2::new(card_w, 54.0), Sense::click());
                         draw_neu_outset(
                             ui.painter(),
                             card_r,
@@ -186,37 +244,66 @@ pub fn render_text_expander(
                             theme,
                             None,
                         );
+                        if !enabled {
+                            ui.painter().rect_filled(
+                                card_r,
+                                CornerRadius::same(theme.radius_card.round() as u8),
+                                with_alpha(theme.bg, 115),
+                            );
+                        }
+                        if is_editing {
+                            ui.painter().rect_stroke(
+                                card_r,
+                                CornerRadius::same(theme.radius_card.round() as u8),
+                                Stroke::new(1.6_f32, theme.accent),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        if card_resp.clicked() {
+                            toggle_changes.push((*orig_idx, !enabled));
+                        }
+                        let is_ml = item.is_multiline() || item.output.contains('\n');
+                        let flat_preview = item.output.replace("\r\n", " \\n ").replace('\n', " \\n ");
+                        let preview: String = if flat_preview.chars().count() > 24 {
+                            let s: String = flat_preview.chars().take(23).collect();
+                            format!("{s}…")
+                        } else {
+                            flat_preview
+                        };
                         let mut c_ui = ui.new_child(
                             egui::UiBuilder::new()
                                 .max_rect(card_r.shrink2(Vec2::new(14.0, 10.0))),
                         );
                         c_ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            neu_badge(ui, theme, &item.input, theme.accent, 48.0);
+                            neu_badge(
+                                ui,
+                                theme,
+                                &item.input,
+                                if enabled { theme.accent } else { theme.text_muted },
+                                48.0,
+                            );
                             ui.label(
                                 RichText::new("→")
                                     .font(FontId::proportional(11.0))
                                     .color(theme.text_muted),
                             );
-                            let preview: String = item
-                                .output
-                                .lines()
-                                .next()
-                                .unwrap_or("")
-                                .chars()
-                                .take(22)
-                                .collect();
                             ui.label(
                                 RichText::new(preview)
                                     .font(FontId::proportional(10.5))
-                                    .color(theme.text_primary),
-                            );
+                                    .color(if enabled {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_muted
+                                    }),
+                            )
+                            .on_hover_text(&item.output);
 
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0;
-                                    let mut on = item.is_enabled();
+                                    let mut on = enabled;
                                     if neu_toggle_switch(ui, theme, &mut on).changed() {
                                         toggle_changes.push((*orig_idx, on));
                                     }
@@ -260,7 +347,7 @@ pub fn render_text_expander(
                                     if neu_forced_button(ui, theme, forced).clicked() {
                                         forced_changes.push((*orig_idx, !forced));
                                     }
-                                    if item.is_multiline() {
+                                    if is_ml {
                                         ui.label(
                                             RichText::new("ML")
                                                 .font(FontId::monospace(8.5))
@@ -283,20 +370,36 @@ pub fn render_text_expander(
         }
     }
     for (idx, f) in forced_changes {
-        if let Some(it) = config.text_expander.items.get_mut(idx) {
+        let id = config.text_expander.items.get_mut(idx).map(|it| {
             it.set_forced(f);
+            it.id.clone()
+        });
+        if let Some(id) = id {
+            config.set_item_forced("textExpander", &id, f);
             dirty = true;
+            toast = Some(if f {
+                "Forced across all profiles".into()
+            } else {
+                "Removed cross-profile force".into()
+            });
         }
     }
     if let Some(idx) = delete_idx {
         if idx < config.text_expander.items.len() {
-            config.text_expander.items.remove(idx);
+            let rem = config.text_expander.items.remove(idx);
+            if st.editing_id.as_deref() == Some(rem.id.as_str()) {
+                st.editing_id = None;
+                st.trigger.clear();
+                st.replacement.clear();
+                st.multiline = false;
+            }
+            config.delete_item_across_profiles("textExpander", &rem.id);
             dirty = true;
             toast = Some("Snippet deleted".into());
         }
     }
     if let Some(it) = edit_item {
-        st.multiline = it.is_multiline();
+        st.multiline = it.is_multiline() || it.output.contains('\n');
         st.editing_id = Some(it.id);
         st.trigger = it.input;
         st.replacement = it.output;
@@ -307,7 +410,11 @@ pub fn render_text_expander(
     }
 
     if dirty {
-        TextExpanderAction::Changed
+        if let Some(msg) = toast {
+            TextExpanderAction::ChangedWithToast(msg)
+        } else {
+            TextExpanderAction::Changed
+        }
     } else if let Some(msg) = toast {
         TextExpanderAction::Toast(msg)
     } else {

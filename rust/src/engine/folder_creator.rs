@@ -1,9 +1,17 @@
 use crate::config::FolderCreatorItem;
 use crate::engine::sender::play_beep_async;
 use std::path::PathBuf;
+use windows::core::{Interface, VARIANT};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IServiceProvider, CLSCTX_LOCAL_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::Shell::{
+    IShellBrowser, IShellWindows, IWebBrowserApp, ShellWindows, SID_STopLevelBrowser,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW,
+    EnumChildWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowTextW, GA_ROOT,
 };
 
 #[repr(C)]
@@ -132,30 +140,113 @@ fn desktop_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
-struct ToolbarSearch {
+fn get_win_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 96];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+fn get_win_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+fn decode_file_url(url: &str) -> Option<PathBuf> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.contains("::{") {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("file:///")
+        .or_else(|| trimmed.strip_prefix("FILE:///"))?;
+    let mut bytes = Vec::with_capacity(stripped.len());
+    let raw = stripped.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
+                bytes.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        if raw[i] == b'/' {
+            bytes.push(b'\\');
+        } else {
+            bytes.push(raw[i]);
+        }
+        i += 1;
+    }
+    let s = String::from_utf8(bytes).ok()?;
+    let pb = PathBuf::from(s);
+    if pb.is_dir() {
+        Some(pb)
+    } else {
+        None
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+struct TabSearch {
+    tabs: Vec<isize>,
+}
+
+unsafe extern "system" fn enum_explorer_tabs(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let st = &mut *(lparam.0 as *mut TabSearch);
+    let cls = get_win_class(hwnd);
+    if cls.eq_ignore_ascii_case("ShellTabWindowClass")
+        || cls.eq_ignore_ascii_case("TabWindowClass")
+    {
+        st.tabs.push(hwnd.0 as isize);
+    }
+    BOOL(1)
+}
+
+struct TextChildSearch {
     found: Option<PathBuf>,
 }
 
 unsafe extern "system" fn enum_explorer_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let state = &mut *(lparam.0 as *mut ToolbarSearch);
-    let mut cls_buf = [0u16; 64];
-    let cls_len = GetClassNameW(hwnd, &mut cls_buf);
-    if cls_len <= 0 {
+    let state = &mut *(lparam.0 as *mut TextChildSearch);
+    let cls = get_win_class(hwnd);
+    let is_toolbar = cls.eq_ignore_ascii_case("ToolbarWindow32");
+    let is_edit = cls.eq_ignore_ascii_case("Edit") || cls.eq_ignore_ascii_case("ComboBox");
+    if !is_toolbar && !is_edit {
         return BOOL(1);
     }
-    let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
-    if !cls.eq_ignore_ascii_case("ToolbarWindow32") {
+    let txt = get_win_text(hwnd);
+    if txt.is_empty() {
         return BOOL(1);
     }
-    let mut txt_buf = [0u16; 1024];
-    let txt_len = GetWindowTextW(hwnd, &mut txt_buf);
-    if txt_len <= 0 {
-        return BOOL(1);
-    }
-    let txt = String::from_utf16_lossy(&txt_buf[..txt_len as usize]);
-    if let Some(dir_str) = txt.strip_prefix("Address: ") {
-        let candidate = PathBuf::from(dir_str.trim());
-        if candidate.is_dir() {
+    if is_toolbar {
+        // Strip localized prefix "<Label>: <path>" (handles English "Address: " and non-English locales).
+        if let Some(colon) = txt.find(": ") {
+            let candidate = PathBuf::from(txt[colon + 2..].trim());
+            if candidate.is_dir() {
+                state.found = Some(candidate);
+                return BOOL(0);
+            }
+        }
+    } else {
+        let candidate = PathBuf::from(txt.trim());
+        if is_absolute_win_path(txt.trim()) && candidate.is_dir() {
             state.found = Some(candidate);
             return BOOL(0);
         }
@@ -163,30 +254,126 @@ unsafe extern "system" fn enum_explorer_child(hwnd: HWND, lparam: LPARAM) -> BOO
     BOOL(1)
 }
 
+/// Resolves the active File Explorer directory using a 7-tier strategy matching legacy
+/// `modules/FolderCreator.ahk:47-184`, including Windows 11 multi-tab `IShellBrowser` support.
 pub fn get_active_explorer_path() -> PathBuf {
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() {
+        let fg_raw = GetForegroundWindow();
+        if fg_raw.0.is_null() {
             return desktop_dir();
         }
-        let mut cls_buf = [0u16; 64];
-        let cls_len = GetClassNameW(fg, &mut cls_buf);
-        if cls_len <= 0 {
+        let root = GetAncestor(fg_raw, GA_ROOT);
+        let fg = if !root.0.is_null() { root } else { fg_raw };
+        let cls = get_win_class(fg);
+        // Tier 1: Desktop (Progman / WorkerW)
+        if cls.eq_ignore_ascii_case("Progman") || cls.eq_ignore_ascii_case("WorkerW") {
             return desktop_dir();
         }
-        let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
-        if !cls.eq_ignore_ascii_case("CabinetWClass")
-            && !cls.eq_ignore_ascii_case("ExploreWClass")
-        {
-            return desktop_dir();
+
+        let is_explorer =
+            cls.eq_ignore_ascii_case("CabinetWClass") || cls.eq_ignore_ascii_case("ExploreWClass");
+
+        if is_explorer {
+            let fg_title = get_win_text(fg);
+            let mut tab_search = TabSearch { tabs: Vec::new() };
+            let _ = EnumChildWindows(
+                fg,
+                Some(enum_explorer_tabs),
+                LPARAM(&mut tab_search as *mut TabSearch as isize),
+            );
+            let active_tab = tab_search.tabs.first().copied();
+
+            // Tiers 2-4 & 7: COM Shell.Application (`IShellWindows`)
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let did_init = hr.is_ok();
+            let mut by_tab: Option<PathBuf> = None;
+            let mut by_hwnd: Option<PathBuf> = None;
+            let mut by_title: Option<PathBuf> = None;
+            let mut any_valid: Option<PathBuf> = None;
+
+            if let Ok(sw) = CoCreateInstance::<_, IShellWindows>(
+                &ShellWindows,
+                None,
+                CLSCTX_LOCAL_SERVER,
+            ) {
+                let count = sw.Count().unwrap_or(0);
+                for i in 0..count {
+                    let v = VARIANT::from(i);
+                    let Ok(disp) = sw.Item(&v) else { continue };
+                    let Ok(wba) = disp.cast::<IWebBrowserApp>() else {
+                        continue;
+                    };
+                    let Ok(url_bstr) = wba.LocationURL() else {
+                        continue;
+                    };
+                    let Some(path) = decode_file_url(&url_bstr.to_string()) else {
+                        continue;
+                    };
+                    if any_valid.is_none() {
+                        any_valid = Some(path.clone());
+                    }
+
+                    let win_hwnd = wba.HWND().map(|h| h.0).unwrap_or(0);
+                    if win_hwnd != fg.0 as isize {
+                        continue;
+                    }
+                    if by_hwnd.is_none() {
+                        by_hwnd = Some(path.clone());
+                    }
+                    // Tier 2: Windows 11 active tab match via IServiceProvider -> IShellBrowser::GetWindow
+                    if let Some(tab_hwnd) = active_tab {
+                        if let Ok(sp) = disp.cast::<IServiceProvider>() {
+                            if let Ok(sb) =
+                                sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser)
+                            {
+                                if let Ok(sb_hwnd) = sb.GetWindow() {
+                                    if sb_hwnd.0 as isize == tab_hwnd {
+                                        by_tab = Some(path.clone());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Tier 4: LocationName title match
+                    if !fg_title.is_empty() {
+                        if let Ok(loc) = wba.LocationName() {
+                            let loc_s = loc.to_string();
+                            if !loc_s.is_empty()
+                                && fg_title
+                                    .to_ascii_lowercase()
+                                    .contains(&loc_s.to_ascii_lowercase())
+                            {
+                                by_title = Some(path.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if did_init {
+                CoUninitialize();
+            }
+
+            if let Some(p) = by_tab.or(by_title).or(by_hwnd) {
+                return p;
+            }
+
+            // Tiers 5-6: ToolbarWindow32 / Edit / ComboBox fallback
+            let mut search = TextChildSearch { found: None };
+            let _ = EnumChildWindows(
+                fg,
+                Some(enum_explorer_child),
+                LPARAM(&mut search as *mut TextChildSearch as isize),
+            );
+            if let Some(p) = search.found {
+                return p;
+            }
+            if let Some(p) = any_valid {
+                return p;
+            }
         }
-        let mut search = ToolbarSearch { found: None };
-        let _ = EnumChildWindows(
-            fg,
-            Some(enum_explorer_child),
-            LPARAM(&mut search as *mut ToolbarSearch as isize),
-        );
-        search.found.unwrap_or_else(desktop_dir)
+
+        desktop_dir()
     }
 }
 
@@ -194,10 +381,20 @@ pub fn execute_folder_creation(
     item: &FolderCreatorItem,
     project_name: Option<&str>,
 ) -> Result<usize, String> {
+    execute_folder_creation_with_base(item, project_name, None)
+}
+
+pub fn execute_folder_creation_with_base(
+    item: &FolderCreatorItem,
+    project_name: Option<&str>,
+    captured_base: Option<PathBuf>,
+) -> Result<usize, String> {
     let base_dir = if item.target_location.eq_ignore_ascii_case("custom")
         && !item.custom_path.trim().is_empty()
     {
         PathBuf::from(item.custom_path.trim())
+    } else if let Some(b) = captured_base {
+        b
     } else {
         get_active_explorer_path()
     };
@@ -212,7 +409,10 @@ pub fn execute_folder_creation(
         return Err("No folder paths configured.".to_string());
     }
 
+    // Best-effort creation: one invalid line won't abort remaining folders or seed files.
     let mut first_created: Option<PathBuf> = None;
+    let mut created_count = 0usize;
+    let mut last_err: Option<String> = None;
     for rel in &folders {
         let norm = rel.replace('/', "\\");
         let full = if is_absolute_win_path(&norm) {
@@ -220,11 +420,21 @@ pub fn execute_folder_creation(
         } else {
             base_dir.join(norm)
         };
-        std::fs::create_dir_all(&full)
-            .map_err(|e| format!("Failed creating '{}': {e}", full.display()))?;
-        if first_created.is_none() {
-            first_created = Some(full);
+        match std::fs::create_dir_all(&full) {
+            Ok(()) => {
+                created_count += 1;
+                if first_created.is_none() {
+                    first_created = Some(full);
+                }
+            }
+            Err(e) => {
+                last_err = Some(format!("Failed creating '{}': {e}", full.display()));
+            }
         }
+    }
+
+    if created_count == 0 {
+        return Err(last_err.unwrap_or_else(|| "Failed to create any folders.".to_string()));
     }
 
     if !item.seed_files.trim().is_empty() {
@@ -264,6 +474,8 @@ pub fn execute_folder_creation(
             let p = base_dir.join(name.trim());
             if p.is_dir() {
                 p
+            } else if let Some(fc) = first_created.filter(|f| f.is_dir()) {
+                fc
             } else {
                 base_dir
             }
@@ -275,7 +487,7 @@ pub fn execute_folder_creation(
             .spawn();
     }
 
-    Ok(folders.len())
+    Ok(created_count)
 }
 
 fn is_absolute_win_path(p: &str) -> bool {

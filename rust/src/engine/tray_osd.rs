@@ -2,29 +2,39 @@ use crate::engine::window_monitor::find_main_window_hwnd;
 use crate::engine::EngineEvent;
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
+    GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    CLEARTYPE_QUALITY, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    DIB_RGB_COLORS, DrawTextW, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_SEMIBOLD,
-    GetDC, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, FW_SEMIBOLD, MONITORINFO, MONITOR_DEFAULTTONEAREST, TRANSPARENT,
+};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::HiDpi::{
-    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    FileOpenDialog, IFileOpenDialog, IShellItem, ShellExecuteW, Shell_NotifyIconW, FOS_FORCEFILESYSTEM,
+    FOS_PICKFOLDERS, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -32,10 +42,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
     CS_VREDRAW, HICON, IDC_ARROW, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA,
-    WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    MF_UNCHECKED, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    ULW_ALPHA, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -50,7 +60,9 @@ const IDM_SHOW: usize = 2001;
 const IDM_TOGGLE_ENABLED: usize = 2002;
 const IDM_TOGGLE_LOCK: usize = 2003;
 const IDM_STARTUP: usize = 2004;
-const IDM_EXIT: usize = 2005;
+const IDM_RESTART_ADMIN: usize = 2005;
+const IDM_VIEW_LOG: usize = 2006;
+const IDM_EXIT: usize = 2007;
 
 #[derive(Debug, Clone)]
 pub struct OsdRequest {
@@ -60,6 +72,8 @@ pub struct OsdRequest {
     pub accent_rgb: [u8; 3],
     pub text_rgb: [u8; 3],
     pub radius: f32,
+    /// `"both"` | `"icon"` | `"text"` | `"off"`
+    pub mode: String,
 }
 
 #[derive(Clone)]
@@ -70,12 +84,28 @@ pub struct TrayOsdHandle {
     enabled: Arc<AtomicBool>,
     locked: Arc<AtomicBool>,
     pending_osd: Arc<Mutex<Option<OsdRequest>>>,
+    debug_log_path: Arc<Mutex<Option<PathBuf>>>,
+    ui_ctx: Arc<Mutex<Option<egui::Context>>>,
     own_pid: u32,
 }
 
 impl TrayOsdHandle {
     pub fn set_main_hwnd(&self, hwnd: isize) {
         self.main_hwnd.store(hwnd, Ordering::Relaxed);
+    }
+
+    pub fn set_debug_log_path(&self, path: PathBuf) {
+        *self.debug_log_path.lock() = Some(path);
+    }
+
+    pub fn set_ui_context(&self, ctx: egui::Context) {
+        *self.ui_ctx.lock() = Some(ctx);
+    }
+
+    fn wake_ui(&self) {
+        if let Some(ctx) = self.ui_ctx.lock().as_ref() {
+            ctx.request_repaint();
+        }
     }
 
     pub fn show_main_window(&self) {
@@ -94,6 +124,7 @@ impl TrayOsdHandle {
                 let _ = SetForegroundWindow(hwnd);
             }
         }
+        self.wake_ui();
     }
 
     pub fn hide_main_window(&self) {
@@ -123,6 +154,9 @@ impl TrayOsdHandle {
     }
 
     pub fn show_osd(&self, req: OsdRequest) {
+        if req.mode.eq_ignore_ascii_case("off") {
+            return;
+        }
         *self.pending_osd.lock() = Some(req);
         let h = self.tray_hwnd.load(Ordering::Relaxed);
         if h != 0 {
@@ -171,6 +205,8 @@ pub fn spawn_tray_and_osd(
         enabled: Arc::new(AtomicBool::new(enabled)),
         locked: Arc::new(AtomicBool::new(locked)),
         pending_osd: Arc::new(Mutex::new(None)),
+        debug_log_path: Arc::new(Mutex::new(None)),
+        ui_ctx: Arc::new(Mutex::new(None)),
         own_pid: std::process::id(),
     };
 
@@ -351,9 +387,14 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_TRAY_ICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                let tx = TRAY_CTX.lock().as_ref().map(|c| c.event_tx.clone());
-                if let Some(tx) = tx {
+                let info = TRAY_CTX
+                    .lock()
+                    .as_ref()
+                    .map(|c| (c.event_tx.clone(), c.handle.clone()));
+                if let Some((tx, handle)) = info {
+                    handle.show_main_window();
                     let _ = tx.send(EngineEvent::TrayToggleWindow);
+                    handle.wake_ui();
                 }
             } else if ev == WM_RBUTTONUP {
                 show_tray_menu(hwnd);
@@ -371,19 +412,35 @@ unsafe extern "system" fn tray_wnd_proc(
                     IDM_SHOW => {
                         handle.show_main_window();
                         let _ = tx.send(EngineEvent::TrayToggleWindow);
+                        handle.wake_ui();
                     }
                     IDM_TOGGLE_ENABLED => {
                         let _ = tx.send(EngineEvent::TrayToggleEngine);
+                        handle.wake_ui();
                     }
                     IDM_TOGGLE_LOCK => {
                         let _ = tx.send(EngineEvent::TrayToggleLock);
+                        handle.wake_ui();
                     }
                     IDM_STARTUP => {
                         let next = !is_startup_enabled();
                         let _ = set_startup_enabled(next);
                     }
+                    IDM_RESTART_ADMIN => {
+                        if restart_as_admin().is_ok() {
+                            let _ = tx.send(EngineEvent::TrayExit);
+                            handle.wake_ui();
+                        }
+                    }
+                    IDM_VIEW_LOG => {
+                        let log_p = handle.debug_log_path.lock().clone();
+                        if let Some(p) = log_p {
+                            open_debug_log(&p);
+                        }
+                    }
                     IDM_EXIT => {
                         let _ = tx.send(EngineEvent::TrayExit);
+                        handle.wake_ui();
                     }
                     _ => {}
                 }
@@ -476,6 +533,15 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         IDM_STARTUP,
         w!("Start with Windows"),
     );
+    if !is_elevated() {
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            IDM_RESTART_ADMIN,
+            w!("Restart as Administrator"),
+        );
+    }
+    let _ = AppendMenuW(menu, MF_STRING, IDM_VIEW_LOG, w!("View Debug Log"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
 
@@ -498,17 +564,82 @@ unsafe fn render_and_show_osd(tray_hwnd: HWND, osd_hwnd: HWND, req: &OsdRequest)
     if osd_hwnd.0.is_null() {
         return;
     }
+    let mode = req.mode.trim().to_ascii_lowercase();
+    if mode == "off" {
+        return;
+    }
+    let show_icon = mode != "text";
+    let show_text = mode != "icon";
 
-    let text = req.profile_name.trim();
-    let icon_sz = 28i32;
-    let pad_x = 18i32;
-    let gap = 12i32;
-    let est_text_w = (text.chars().count() as i32 * 9).clamp(60, 260);
-    let w = (pad_x * 2 + icon_sz + gap + est_text_w).clamp(160, 380);
-    let h = 52i32;
+    // Determine target monitor & DPI scale
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    let hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    let mut dpi_x = 96u32;
+    let mut dpi_y = 96u32;
+    let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+    let scale = (dpi_x as f32 / 96.0).clamp(1.0, 3.0);
+
+    let text = if req.profile_name.to_ascii_lowercase().starts_with("profile:") {
+        req.profile_name.trim().to_string()
+    } else {
+        format!("Profile: {}", req.profile_name.trim())
+    };
+    let icon_sz = (28.0 * scale).round() as i32;
+    let pad_x = (16.0 * scale).round() as i32;
+    let gap = (11.0 * scale).round() as i32;
+    let h = (52.0 * scale).round() as i32;
+    let font_px = (-16.0 * scale).round() as i32;
 
     let screen_dc = GetDC(None);
     let mem_dc = CreateCompatibleDC(screen_dc);
+
+    let font = CreateFontW(
+        font_px,
+        0,
+        0,
+        0,
+        FW_SEMIBOLD.0 as i32,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        CLEARTYPE_QUALITY.0 as u32,
+        0,
+        w!("Segoe UI"),
+    );
+    let old_font = SelectObject(mem_dc, font);
+
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let measured_text_w = if show_text {
+        let mut calc = RECT {
+            left: 0,
+            top: 0,
+            right: (420.0 * scale) as i32,
+            bottom: h,
+        };
+        let _ = DrawTextW(
+            mem_dc,
+            &mut wide,
+            &mut calc,
+            DT_CALCRECT | DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        (calc.right - calc.left).clamp((48.0 * scale) as i32, (360.0 * scale) as i32)
+    } else {
+        0
+    };
+
+    let w = if show_icon && show_text {
+        pad_x * 2 + icon_sz + gap + measured_text_w
+    } else if show_icon {
+        h
+    } else {
+        pad_x * 2 + measured_text_w
+    }
+    .clamp((52.0 * scale) as i32, (480.0 * scale) as i32);
+
     let bi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -523,6 +654,8 @@ unsafe fn render_and_show_osd(tray_hwnd: HWND, osd_hwnd: HWND, req: &OsdRequest)
     };
     let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
     let Ok(hbmp) = CreateDIBSection(mem_dc, &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
+        SelectObject(mem_dc, old_font);
+        let _ = DeleteObject(font);
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(None, screen_dc);
         return;
@@ -531,7 +664,7 @@ unsafe fn render_and_show_osd(tray_hwnd: HWND, osd_hwnd: HWND, req: &OsdRequest)
 
     // Draw rounded Neumorphic pill directly into BGRA buffer (premultiplied alpha).
     let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (w * h * 4) as usize);
-    let r = req.radius.clamp(6.0, (h as f32) * 0.5);
+    let r = (req.radius * scale).clamp(0.0, (h as f32) * 0.5);
     let hw = w as f32 * 0.5 - 1.5;
     let hh = h as f32 * 0.5 - 1.5;
     let cx = w as f32 * 0.5;
@@ -549,7 +682,7 @@ unsafe fn render_and_show_osd(tray_hwnd: HWND, osd_hwnd: HWND, req: &OsdRequest)
                 pixels[idx..idx + 4].fill(0);
             } else {
                 let cov = (0.8 - d).clamp(0.0, 1.0);
-                let is_border = d > -1.4;
+                let is_border = d > -(1.4 * scale);
                 let rgb = if is_border { req.accent_rgb } else { req.bg_rgb };
                 let a = (cov * if is_border { 235.0 } else { 246.0 }) as u8;
                 let af = a as f32 / 255.0;
@@ -561,127 +694,88 @@ unsafe fn render_and_show_osd(tray_hwnd: HWND, osd_hwnd: HWND, req: &OsdRequest)
         }
     }
 
-    // Blit loaded profile PNG icon (or accent dot fallback).
-    let ix = pad_x;
-    let iy = (h - icon_sz) / 2;
-    let mut drew_icon = false;
-    if let Some(ref ipath) = req.icon_path {
-        if let Ok(bytes) = std::fs::read(ipath) {
-            if let Ok(img) = image::load_from_memory(&bytes) {
-                let resized = img
-                    .resize_exact(
-                        icon_sz as u32,
-                        icon_sz as u32,
-                        image::imageops::FilterType::Lanczos3,
-                    )
-                    .to_rgba8();
-                for sy in 0..icon_sz {
-                    for sx in 0..icon_sz {
-                        let sp = resized.get_pixel(sx as u32, sy as u32);
-                        let sa = sp[3] as f32 / 255.0;
-                        if sa <= 0.01 {
-                            continue;
-                        }
-                        let dst_idx = (((iy + sy) * w + (ix + sx)) * 4) as usize;
-                        let inv = 1.0 - sa;
-                        pixels[dst_idx] = (sp[2] as f32 * sa + pixels[dst_idx] as f32 * inv) as u8;
-                        pixels[dst_idx + 1] =
-                            (sp[1] as f32 * sa + pixels[dst_idx + 1] as f32 * inv) as u8;
-                        pixels[dst_idx + 2] =
-                            (sp[0] as f32 * sa + pixels[dst_idx + 2] as f32 * inv) as u8;
-                        pixels[dst_idx + 3] = pixels[dst_idx + 3].max(sp[3]);
+    if show_icon {
+        let ix = if show_text { pad_x } else { (w - icon_sz) / 2 };
+        let iy = (h - icon_sz) / 2;
+        let loaded_bytes = req
+            .icon_path
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .unwrap_or_else(|| include_bytes!("../../assets/app-icon.png").to_vec());
+        if let Ok(img) = image::load_from_memory(&loaded_bytes) {
+            let resized = img
+                .resize_exact(
+                    icon_sz as u32,
+                    icon_sz as u32,
+                    image::imageops::FilterType::Lanczos3,
+                )
+                .to_rgba8();
+            for sy in 0..icon_sz {
+                for sx in 0..icon_sz {
+                    let sp = resized.get_pixel(sx as u32, sy as u32);
+                    let sa = sp[3] as f32 / 255.0;
+                    if sa <= 0.01 {
+                        continue;
                     }
-                }
-                drew_icon = true;
-            }
-        }
-    }
-    if !drew_icon {
-        let cr = 9.0_f32;
-        let ccx = ix as f32 + icon_sz as f32 * 0.5;
-        let ccy = iy as f32 + icon_sz as f32 * 0.5;
-        for sy in (iy)..(iy + icon_sz) {
-            for sx in (ix)..(ix + icon_sz) {
-                let dist = ((sx as f32 + 0.5 - ccx).powi(2) + (sy as f32 + 0.5 - ccy).powi(2)).sqrt();
-                if dist <= cr {
-                    let dst_idx = ((sy * w + sx) * 4) as usize;
-                    pixels[dst_idx] = req.accent_rgb[2];
-                    pixels[dst_idx + 1] = req.accent_rgb[1];
-                    pixels[dst_idx + 2] = req.accent_rgb[0];
-                    pixels[dst_idx + 3] = 255;
+                    let dst_idx = (((iy + sy) * w + (ix + sx)) * 4) as usize;
+                    let inv = 1.0 - sa;
+                    pixels[dst_idx] = (sp[2] as f32 * sa + pixels[dst_idx] as f32 * inv) as u8;
+                    pixels[dst_idx + 1] =
+                        (sp[1] as f32 * sa + pixels[dst_idx + 1] as f32 * inv) as u8;
+                    pixels[dst_idx + 2] =
+                        (sp[0] as f32 * sa + pixels[dst_idx + 2] as f32 * inv) as u8;
+                    pixels[dst_idx + 3] = pixels[dst_idx + 3].max(sp[3]);
                 }
             }
         }
     }
 
-    // Snapshot alpha before GDI text so we can keep GDI text opaque (GDI zeros alpha on drawn pixels).
-    let pre_text_alpha: Vec<u8> = pixels.chunks_exact(4).map(|p| p[3]).collect();
-    let pre_text_rgb: Vec<[u8; 3]> = pixels.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
+    if show_text {
+        let pre_text_alpha: Vec<u8> = pixels.chunks_exact(4).map(|p| p[3]).collect();
+        let pre_text_rgb: Vec<[u8; 3]> = pixels.chunks_exact(4).map(|p| [p[0], p[1], p[2]]).collect();
+        let _ = SetBkMode(mem_dc, TRANSPARENT);
+        let _ = SetTextColor(
+            mem_dc,
+            COLORREF(
+                (req.text_rgb[0] as u32)
+                    | ((req.text_rgb[1] as u32) << 8)
+                    | ((req.text_rgb[2] as u32) << 16),
+            ),
+        );
+        let mut rc = RECT {
+            left: if show_icon { pad_x + icon_sz + gap } else { pad_x },
+            top: 0,
+            right: w - pad_x,
+            bottom: h,
+        };
+        let _ = DrawTextW(
+            mem_dc,
+            &mut wide,
+            &mut rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
+            let changed = px[0] != pre_text_rgb[i][0]
+                || px[1] != pre_text_rgb[i][1]
+                || px[2] != pre_text_rgb[i][2];
+            if changed {
+                px[3] = 255;
+            } else {
+                px[3] = pre_text_alpha[i];
+            }
+        }
+    }
 
-    let font = CreateFontW(
-        -16,
-        0,
-        0,
-        0,
-        FW_SEMIBOLD.0 as i32,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        CLEARTYPE_QUALITY.0 as u32,
-        0,
-        w!("Segoe UI"),
-    );
-    let old_font = SelectObject(mem_dc, font);
-    let _ = SetBkMode(mem_dc, TRANSPARENT);
-    let _ = SetTextColor(
-        mem_dc,
-        COLORREF(
-            (req.text_rgb[0] as u32)
-                | ((req.text_rgb[1] as u32) << 8)
-                | ((req.text_rgb[2] as u32) << 16),
-        ),
-    );
-    let mut rc = RECT {
-        left: pad_x + icon_sz + gap,
-        top: 0,
-        right: w - pad_x,
-        bottom: h,
-    };
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    let _ = DrawTextW(
-        mem_dc,
-        &mut wide,
-        &mut rc,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
     SelectObject(mem_dc, old_font);
     let _ = DeleteObject(font);
 
-    // Fix GDI's zeroed alpha on text pixels.
-    for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
-        let changed = px[0] != pre_text_rgb[i][0]
-            || px[1] != pre_text_rgb[i][1]
-            || px[2] != pre_text_rgb[i][2];
-        if changed {
-            px[3] = 255;
-        } else {
-            px[3] = pre_text_alpha[i];
-        }
-    }
-
-    // Position bottom-right on the monitor currently under the cursor!
-    let mut cursor = POINT::default();
-    let _ = GetCursorPos(&mut cursor);
-    let hmon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    let margin = (24.0 * scale).round() as i32;
     let (pos_x, pos_y) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-        (mi.rcWork.right - w - 24, mi.rcWork.bottom - h - 24)
+        (mi.rcWork.right - w - margin, mi.rcWork.bottom - h - margin)
     } else {
         (100, 100)
     };
@@ -714,14 +808,21 @@ unsafe fn render_and_show_osd(tray_hwnd: HWND, osd_hwnd: HWND, req: &OsdRequest)
     let _ = DeleteDC(mem_dc);
     let _ = ReleaseDC(None, screen_dc);
 
-    let _ = SetTimer(tray_hwnd, TIMER_HIDE_OSD, 1400, None);
+    let _ = SetTimer(tray_hwnd, TIMER_HIDE_OSD, 1600, None);
 }
 
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE_NAME: &str = "AutoHotKeyboard";
 
+fn legacy_startup_lnk_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|ad| {
+        PathBuf::from(ad)
+            .join("Microsoft\\Windows\\Start Menu\\Programs\\Startup\\AutoHotKeyboard.lnk")
+    })
+}
+
 pub fn is_startup_enabled() -> bool {
-    unsafe {
+    let reg_on = unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,
@@ -732,22 +833,30 @@ pub fn is_startup_enabled() -> bool {
         )
         .is_err()
         {
-            return false;
+            false
+        } else {
+            let res = RegQueryValueExW(
+                hkey,
+                &HSTRING::from(RUN_VALUE_NAME),
+                None,
+                None,
+                None,
+                None,
+            );
+            let _ = RegCloseKey(hkey);
+            res.is_ok()
         }
-        let res = RegQueryValueExW(
-            hkey,
-            &HSTRING::from(RUN_VALUE_NAME),
-            None,
-            None,
-            None,
-            None,
-        );
-        let _ = RegCloseKey(hkey);
-        res.is_ok()
-    }
+    };
+    reg_on || legacy_startup_lnk_path().map(|p| p.exists()).unwrap_or(false)
 }
 
 pub fn set_startup_enabled(enable: bool) -> Result<(), String> {
+    // Always remove any legacy Startup folder .lnk to avoid double-launching.
+    if let Some(lnk) = legacy_startup_lnk_path() {
+        if lnk.exists() {
+            let _ = std::fs::remove_file(&lnk);
+        }
+    }
     unsafe {
         let mut hkey = HKEY::default();
         let open_err = RegOpenKeyExW(
@@ -763,7 +872,7 @@ pub fn set_startup_enabled(enable: bool) -> Result<(), String> {
         if enable {
             let exe = std::env::current_exe()
                 .map_err(|e| format!("Cannot resolve current exe: {e}"))?;
-            let val = format!("\"{}\"", exe.display());
+            let val = format!("\"{}\" --minimized", exe.display());
             let wide: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
             let bytes = std::slice::from_raw_parts(
                 wide.as_ptr() as *const u8,
@@ -787,6 +896,85 @@ pub fn set_startup_enabled(enable: bool) -> Result<(), String> {
             let _ = RegCloseKey(hkey);
             Ok(())
         }
+    }
+}
+
+pub fn is_elevated() -> bool {
+    unsafe {
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+pub fn restart_as_admin() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve exe: {e}"))?;
+    let h_exe = HSTRING::from(exe.to_string_lossy().as_ref());
+    let res = unsafe { ShellExecuteW(None, w!("runas"), &h_exe, None, None, SW_SHOWNORMAL) };
+    if (res.0 as isize) <= 32 {
+        Err(format!("UAC elevation cancelled or failed (code {}).", res.0 as isize))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn open_debug_log(path: &Path) {
+    if !path.exists() {
+        let _ = std::fs::write(path, "[AutoHotKeyboard] Debug log initialized.\r\n");
+    }
+    let h_arg = HSTRING::from(format!("\"{}\"", path.display()));
+    unsafe {
+        let _ = ShellExecuteW(None, w!("open"), w!("notepad.exe"), &h_arg, None, SW_SHOWNORMAL);
+    }
+}
+
+pub fn append_debug_log(path: &Path, line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Native Win32 Folder Picker Dialog via COM `IFileOpenDialog` (`FOS_PICKFOLDERS`).
+pub fn open_folder_dialog(title: &str) -> Option<String> {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let did_init = hr.is_ok();
+        let result = (|| -> windows::core::Result<String> {
+            let dlg: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let opts = dlg.GetOptions()?;
+            dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+            let h_title = HSTRING::from(title);
+            let _ = dlg.SetTitle(&h_title);
+            dlg.Show(None)?;
+            let item: IShellItem = dlg.GetResult()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = pwstr.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            Ok(path)
+        })();
+        if did_init {
+            CoUninitialize();
+        }
+        result.ok().filter(|s| !s.is_empty())
     }
 }
 
@@ -824,7 +1012,6 @@ pub fn open_file_dialog(title: &str, filter: &str) -> Option<String> {
         fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
     }
 
-    // Filter must be double-NUL terminated, e.g. "Executables\0*.exe\0All Files\0*.*\0\0"
     let mut filter_w: Vec<u16> = filter.encode_utf16().collect();
     filter_w.push(0);
     filter_w.push(0);
@@ -845,7 +1032,7 @@ pub fn open_file_dialog(title: &str, filter: &str) -> Option<String> {
         n_max_file_title: 0,
         lpstr_initial_dir: std::ptr::null(),
         lpstr_title: title_w.as_ptr(),
-        flags: 0x0008_0000 | 0x0000_1000 | 0x0000_0008, // OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR
+        flags: 0x0008_0000 | 0x0000_1000 | 0x0000_0008,
         n_file_offset: 0,
         n_file_extension: 0,
         lpstr_def_ext: std::ptr::null(),

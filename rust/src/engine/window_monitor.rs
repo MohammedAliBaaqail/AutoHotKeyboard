@@ -1,4 +1,4 @@
-use crate::engine::icons::extract_exe_icon_to_png;
+use crate::engine::icons::{extract_exe_icon_to_png, extract_window_icon_to_png};
 use crate::engine::EngineEvent;
 use crossbeam_channel::Sender;
 use parking_lot::RwLock;
@@ -52,6 +52,7 @@ pub struct MonitorSharedState {
     pub own_pid: u32,
     pub rules: RwLock<Vec<ProfileMatchRule>>,
     pub active_profile: RwLock<String>,
+    pub ui_ctx: RwLock<Option<egui::Context>>,
     pub thread_id: AtomicU32,
 }
 
@@ -150,10 +151,7 @@ fn evaluate_window_state() {
         return;
     };
     let shared = &global.shared;
-    if shared.shutdown.load(Ordering::Relaxed)
-        || !shared.enabled.load(Ordering::Relaxed)
-        || shared.profile_locked.load(Ordering::Relaxed)
-    {
+    if shared.shutdown.load(Ordering::Relaxed) || shared.profile_locked.load(Ordering::Relaxed) {
         return;
     }
 
@@ -183,7 +181,9 @@ fn evaluate_window_state() {
                 }
             } else if !is_ignored_shell_proc(&proc_name) {
                 let effective_proc = if proc_name.eq_ignore_ascii_case("applicationframehost.exe") {
-                    unwrap_uwp_child_proc(hwnd).unwrap_or(proc_name)
+                    unwrap_uwp_child_proc(hwnd)
+                        .map(|(n, _)| n)
+                        .unwrap_or(proc_name)
                 } else {
                     proc_name
                 };
@@ -214,7 +214,9 @@ fn evaluate_window_state() {
                 && !is_ignored_shell_proc(&proc_name)
             {
                 let effective_proc = if proc_name.eq_ignore_ascii_case("applicationframehost.exe") {
-                    unwrap_uwp_child_proc(hwnd).unwrap_or(proc_name)
+                    unwrap_uwp_child_proc(hwnd)
+                        .map(|(n, _)| n)
+                        .unwrap_or(proc_name)
                 } else {
                     proc_name
                 };
@@ -232,11 +234,13 @@ fn evaluate_window_state() {
     if let Some((target_prof, trigger_exe)) = matched {
         let current = shared.active_profile.read().clone();
         if target_prof != current && rules.iter().any(|r| r.key == target_prof) {
-            *shared.active_profile.write() = target_prof.clone();
             let _ = global.event_tx.send(EngineEvent::ProfileSwitchRequested {
                 profile_name: target_prof,
                 trigger_exe,
             });
+            if let Some(ctx) = shared.ui_ctx.read().as_ref() {
+                ctx.request_repaint();
+            }
         }
     }
 }
@@ -419,7 +423,7 @@ fn foreground_window_info() -> Option<(HWND, String, u32)> {
 
 struct UwpSearch {
     parent_pid: u32,
-    found_proc: Option<String>,
+    found: Option<(String, String)>,
 }
 
 unsafe extern "system" fn enum_uwp_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -430,7 +434,7 @@ unsafe extern "system" fn enum_uwp_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if let Some(path) = get_process_path(pid) {
             let name = exe_name_from_path(&path);
             if !name.eq_ignore_ascii_case("applicationframehost.exe") {
-                state.found_proc = Some(name);
+                state.found = Some((name, path));
                 return BOOL(0);
             }
         }
@@ -438,20 +442,20 @@ unsafe extern "system" fn enum_uwp_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-fn unwrap_uwp_child_proc(hwnd: HWND) -> Option<String> {
+fn unwrap_uwp_child_proc(hwnd: HWND) -> Option<(String, String)> {
     let mut parent_pid = 0u32;
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut parent_pid));
         let mut s = UwpSearch {
             parent_pid,
-            found_proc: None,
+            found: None,
         };
         let _ = EnumChildWindows(
             hwnd,
             Some(enum_uwp_child),
             LPARAM(&mut s as *mut UwpSearch as isize),
         );
-        s.found_proc
+        s.found
     }
 }
 
@@ -481,9 +485,9 @@ unsafe extern "system" fn enum_running_windows(hwnd: HWND, lparam: LPARAM) -> BO
     };
     let mut exe_name = exe_name_from_path(&exe_path);
     if exe_name.eq_ignore_ascii_case("applicationframehost.exe") {
-        if let Some(child_proc) = unwrap_uwp_child_proc(hwnd) {
+        if let Some((child_proc, child_path)) = unwrap_uwp_child_proc(hwnd) {
             exe_name = child_proc;
-            exe_path = exe_name.clone();
+            exe_path = child_path;
         }
     }
     let low = exe_name.to_ascii_lowercase();
@@ -507,8 +511,12 @@ unsafe extern "system" fn enum_running_windows(hwnd: HWND, lparam: LPARAM) -> BO
 
     if let Some(dir) = state.icons_dir {
         let out_png = dir.join(format!("{stem}.png"));
-        if !out_png.exists() && Path::new(&exe_path).exists() {
-            let _ = extract_exe_icon_to_png(Path::new(&exe_path), &out_png);
+        if !out_png.exists() {
+            let ok = Path::new(&exe_path).exists()
+                && extract_exe_icon_to_png(Path::new(&exe_path), &out_png);
+            if !ok {
+                let _ = extract_window_icon_to_png(hwnd, &out_png);
+            }
         }
     }
 

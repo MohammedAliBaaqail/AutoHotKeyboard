@@ -612,14 +612,15 @@ pub fn draw_preset_swatch(
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let bg = parse_hex(bg_hex).unwrap_or(Color32::from_rgb(0xE8, 0xDF, 0xD5));
     let acc = parse_hex(accent_hex).unwrap_or(Color32::from_rgb(0xD9, 0x77, 0x06));
-    let r = (radius as f32 * 0.65).clamp(2.0, 14.0);
+    let r = (radius as f32).clamp(0.0, 24.0);
     let cr = CornerRadius::same(r.round() as u8);
     let p = ui.painter();
 
-    let d = ((distance as f32 * 0.65).round().clamp(1.0, 5.0)) as i8;
-    let b = ((blur as f32 * 0.7).round().clamp(0.0, 12.0)) as u8;
-    let dark_a = (((dark_intensity as f32 / 100.0) * 1.1).clamp(0.12, 0.55) * 255.0) as u8;
-    let light_a = (((light_intensity as f32 / 100.0) * 1.1).clamp(0.10, 0.60) * 255.0) as u8;
+    let d = ((distance as f32 * 0.75).round().clamp(1.0, 6.0)) as i8;
+    let b = ((blur as f32).round().clamp(0.0, 14.0)) as u8;
+    let cap = if blur == 0 { 0.85 } else { 0.60 };
+    let dark_a = (((dark_intensity as f32 / 100.0) * 1.1).clamp(0.12, cap) * 255.0) as u8;
+    let light_a = (((light_intensity as f32 / 100.0) * 1.1).clamp(0.10, cap) * 255.0) as u8;
 
     p.add(
         egui::epaint::Shadow {

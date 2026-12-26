@@ -1,8 +1,10 @@
-use crate::theme::neu::{draw_neu_inset, neu_icon_button, NeuElevation};
+use crate::config::AppConfig;
+use crate::engine::system_tools::SYSTEM_ACTIONS;
+use crate::theme::neu::{draw_neu_inset, neu_icon_button, neu_toggle_switch, NeuElevation};
 use crate::theme::NeuTheme;
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Painter, Rect, Response, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, Vec2,
+    Align2, ComboBox, Color32, CornerRadius, FontId, Painter, Rect, Response, RichText, Sense,
+    Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 
 pub fn draw_monitor_icon(p: &Painter, r: Rect, col: Color32) {
@@ -166,4 +168,128 @@ pub fn neu_hotkey_recorder(
         color,
     );
     resp
+}
+
+/// Compact module-level enable switch row so hidden/re-shown modules can always be re-enabled.
+pub fn neu_module_enable_bar(
+    ui: &mut Ui,
+    theme: &NeuTheme,
+    label: &str,
+    enabled: &mut bool,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let lbl_col = if *enabled {
+            theme.text_secondary
+        } else {
+            theme.accent
+        };
+        ui.label(
+            RichText::new(if *enabled {
+                format!("{label} Active")
+            } else {
+                format!("{label} Disabled")
+            })
+            .font(FontId::monospace(9.5))
+            .color(lbl_col)
+            .strong(),
+        );
+        if neu_toggle_switch(ui, theme, enabled).changed() {
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// Shared dynamic action selector listing built-in `SYSTEM_ACTIONS` PLUS all configured
+/// App Launchers (`al-*`), Macros (`macro-*`), and Mouse Scripts (`ms-*`) across profiles.
+pub fn render_full_action_combo(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    value: &mut String,
+    config: &AppConfig,
+    width: f32,
+) -> bool {
+    let mut options: Vec<(String, String)> = SYSTEM_ACTIONS
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+
+    // Active profile items first, then fallback across all profiles
+    let mut seen_al = std::collections::HashSet::new();
+    for item in &config.app_launcher.items {
+        if !item.id.is_empty() && seen_al.insert(item.id.clone()) {
+            let aid = if item.id.starts_with("al-") {
+                item.id.clone()
+            } else {
+                format!("al-{}", item.id)
+            };
+            let name = if item.name.trim().is_empty() {
+                item.target.clone()
+            } else {
+                item.name.clone()
+            };
+            options.push((aid, format!("Launch: {name}")));
+        }
+    }
+    let mut seen_mr = std::collections::HashSet::new();
+    for item in &config.macro_recorder.items {
+        if !item.id.is_empty() && seen_mr.insert(item.id.clone()) {
+            let mid = if item.id.starts_with("macro-") {
+                item.id.clone()
+            } else {
+                format!("macro-{}", item.id)
+            };
+            let name = if item.name.trim().is_empty() {
+                mid.clone()
+            } else {
+                item.name.clone()
+            };
+            options.push((mid, format!("Macro: {name}")));
+        }
+    }
+    let mut seen_ms = std::collections::HashSet::new();
+    for item in &config.auto_clicker.items {
+        if !item.id.is_empty() && seen_ms.insert(item.id.clone()) {
+            let sid = if item.id.starts_with("ms-") {
+                item.id.clone()
+            } else {
+                format!("ms-{}", item.id)
+            };
+            let name = if item.name.trim().is_empty() {
+                sid.clone()
+            } else {
+                item.name.clone()
+            };
+            options.push((sid, format!("Mouse Script: {name}")));
+        }
+    }
+
+    let selected_label = if value.trim().is_empty() || value.eq_ignore_ascii_case("none") {
+        "Disabled".to_string()
+    } else {
+        options
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(value.trim()))
+            .map(|(_, l)| l.clone())
+            .unwrap_or_else(|| value.clone())
+    };
+
+    let mut changed = false;
+    ComboBox::from_id_salt(id_salt)
+        .width(width)
+        .selected_text(selected_label)
+        .show_ui(ui, |ui| {
+            for (k, label) in &options {
+                let is_sel = (k == "None"
+                    && (value.trim().is_empty() || value.eq_ignore_ascii_case("none")))
+                    || value.eq_ignore_ascii_case(k);
+                if ui.selectable_label(is_sel, label).clicked() && !is_sel {
+                    *value = k.clone();
+                    changed = true;
+                }
+            }
+        });
+    changed
 }

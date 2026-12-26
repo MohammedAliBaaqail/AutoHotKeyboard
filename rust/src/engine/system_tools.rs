@@ -1,60 +1,67 @@
-use crate::config::MacroStep;
-use crate::engine::keys::{parse_hotkey, HotkeySpec};
+use crate::config::{MacroStep, MouseScriptItem};
+use crate::engine::keys::HotkeySpec;
+use crate::engine::mouse_studio::play_mouse_script_item;
 use crate::engine::sender::{
-    launch_target, play_beep_async, send_hotkey_combo, send_vk_down, send_vk_tap, send_vk_up,
-    toggle_master_mute,
+    launch_target, play_beep_async, send_hotkey_combo, send_vk_tap, toggle_master_mute,
 };
-use crate::engine::EngineEvent;
+use crate::engine::{play_macro_steps, EngineEvent};
 use crossbeam_channel::Sender;
 use image::RgbaImage;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::{w, Interface};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::core::{w, Interface, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC,
-    DeleteObject, DrawTextW, GetDC, GetDIBits, GetMonitorInfoW,
-    MonitorFromWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
+    GetDIBits, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, Rectangle,
+    ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CENTER,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_BOLD, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    SRCCOPY, TRANSPARENT, AC_SRC_ALPHA, AC_SRC_OVER,
+    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
     ISimpleAudioVolume, MMDeviceEnumerator,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetForegroundWindow, GetLayeredWindowAttributes, GetMessageW, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, GetWindowThreadProcessId, IsZoomed, LoadCursorW, PeekMessageW, PostQuitMessage,
-    RegisterClassW, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow,
-    TranslateMessage, UpdateLayeredWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDC_CROSS, LWA_ALPHA, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, ULW_ALPHA,
-    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_RBUTTONDOWN, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
+    GetWindowRect, GetWindowThreadProcessId, IsWindow, IsZoomed, LoadCursorW, PeekMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, GWL_EXSTYLE,
+    GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_CROSS, LWA_ALPHA, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN,
+    SM_CYCAPTION, SM_CYFRAME, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, ULW_ALPHA, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CF_UNICODETEXT: u32 = 13;
+
+pub const COLOR_FORMATS: &[&str] = &["HEX", "HEX_BARE", "RGB", "RGBA", "HSL", "HSV", "CMYK"];
 
 pub const SYSTEM_ACTIONS: &[(&str, &str)] = &[
     ("None", "Disabled"),
@@ -84,6 +91,7 @@ pub const SYSTEM_ACTIONS: &[(&str, &str)] = &[
     ("NewTab", "New Tab (Ctrl+T)"),
     ("CloseTab", "Close Tab (Ctrl+W)"),
     ("ReopenTab", "Reopen Tab (Ctrl+Shift+T)"),
+    ("DuplicateTab", "Duplicate Tab (Alt+D, Enter)"),
     ("NextTab", "Next Tab (Ctrl+Tab)"),
     ("PrevTab", "Prev Tab (Ctrl+Shift+Tab)"),
     ("ReloadPage", "Hard Reload (Ctrl+F5)"),
@@ -105,7 +113,11 @@ pub const SYSTEM_ACTIONS: &[(&str, &str)] = &[
 ];
 
 pub fn action_short_label(id: &str) -> &'static str {
-    match id {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return "Empty";
+    }
+    match trimmed {
         "ScreenOcr" => "OCR",
         "ColorPicker" => "Color Pick",
         "NextDesktop" => "Next Desk",
@@ -117,10 +129,15 @@ pub fn action_short_label(id: &str) -> &'static str {
         "TaskView" => "Task View",
         "ShowDesktop" => "Desktop",
         "LockWorkstation" => "Lock PC",
+        "Sleep" | "Suspend" => "Sleep",
+        "Hibernate" => "Hibernate",
         "Calculator" => "Calc",
         "Screenshot" => "Snip",
         "MaximizeWindow" => "Maximize",
         "MinimizeWindow" => "Minimize",
+        "MinimizeAll" => "Min All",
+        "SnapLeft" => "Snap Left",
+        "SnapRight" => "Snap Right",
         "CloseWindow" => "Close Win",
         "PlayPause" => "Play/Pause",
         "NextTrack" => "Next Track",
@@ -129,22 +146,37 @@ pub fn action_short_label(id: &str) -> &'static str {
         "StartMenu" => "Start",
         "NewTab" => "New Tab",
         "CloseTab" => "Close Tab",
+        "ReopenTab" => "Reopen Tab",
+        "DuplicateTab" => "Dup Tab",
+        "NextTab" => "Next Tab",
+        "PrevTab" => "Prev Tab",
         "ReloadPage" => "Reload",
         "Back" => "Back",
         "Forward" => "Forward",
+        "ScrollTop" => "Top",
+        "ScrollBottom" => "Bottom",
         "VolumeUp" => "Vol +",
         "VolumeDown" => "Vol -",
-        "None" | "" => "Empty",
+        "ClipboardHistory" => "Clipboard",
+        "EmojiPicker" => "Emoji",
+        "PastePlainText" => "Paste Raw",
+        "FileExplorer" => "Explorer",
+        "WindowsSettings" => "Settings",
+        "GameBar" => "Game Bar",
         _ => "Action",
     }
 }
 
 pub fn action_friendly_name(id: &str) -> &str {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return "Disabled";
+    }
     SYSTEM_ACTIONS
         .iter()
-        .find(|(k, _)| *k == id)
+        .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
         .map(|(_, label)| *label)
-        .unwrap_or(if id.is_empty() { "Disabled" } else { id })
+        .unwrap_or(trimmed)
 }
 
 #[derive(Clone)]
@@ -154,8 +186,17 @@ pub struct SystemActionContext {
     pub color_format: String,
     pub sleep_hibernate: bool,
     pub sleep_timer_min: u32,
+    pub accent_rgb: [u8; 3],
     pub app_launchers: Vec<(String, String, String)>, // (id, name, target)
     pub macros: Vec<(String, String, Vec<MacroStep>)>, // (id, name, steps)
+    pub mouse_scripts: Vec<MouseScriptItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorPickerTarget {
+    SystemTools,
+    ScreenScannerPixel,
+    ScreenScannerPoint,
 }
 
 #[link(name = "powrprof")]
@@ -164,28 +205,96 @@ extern "system" {
     fn LockWorkStation() -> i32;
 }
 
-static LAST_GHOST_HWND: AtomicIsize = AtomicIsize::new(0);
-static SHADE_HEIGHTS: Mutex<Option<HashMap<isize, i32>>> = Mutex::new(None);
+static LAST_EXTERNAL_HWND: AtomicIsize = AtomicIsize::new(0);
+static GHOST_MAP: Mutex<Option<HashMap<isize, u8>>> = Mutex::new(None);
+static SHADE_SAVED: Mutex<Option<HashMap<isize, RECT>>> = Mutex::new(None);
 static BORDERLESS_SAVED: Mutex<Option<HashMap<isize, (i32, i32, RECT)>>> = Mutex::new(None);
 static LAST_DESKTOP_TICK: Mutex<Option<Instant>> = Mutex::new(None);
 static SLEEP_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SLEEP_TIMER_CANCEL: AtomicBool = AtomicBool::new(false);
 static SLEEP_TIMER_SECS: AtomicU32 = AtomicU32::new(0);
 static COLOR_PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Color picker intercepted command: 0 = none, 1 = pick (LMB), 2 = cancel (RMB/Esc), 3 = cycle format (Space)
+static COLOR_PICKER_CMD: AtomicI32 = AtomicI32::new(0);
 static REGION_PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-fn active_external_hwnd(own_pid: u32) -> Option<HWND> {
+pub fn is_color_picker_active() -> bool {
+    COLOR_PICKER_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn handle_color_picker_kb_intercept(vk: u16, is_down: bool) -> bool {
+    if !is_color_picker_active() {
+        return false;
+    }
+    match vk {
+        0x1B => {
+            if is_down {
+                COLOR_PICKER_CMD.store(2, Ordering::Release);
+            }
+            true
+        }
+        0x20 => {
+            if is_down {
+                COLOR_PICKER_CMD.store(3, Ordering::Release);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn handle_color_picker_mouse_intercept(is_lmb: bool, is_rmb: bool, is_down: bool) -> bool {
+    if !is_color_picker_active() {
+        return false;
+    }
+    if is_lmb {
+        if is_down {
+            COLOR_PICKER_CMD.store(1, Ordering::Release);
+        }
+        return true;
+    }
+    if is_rmb {
+        if is_down {
+            COLOR_PICKER_CMD.store(2, Ordering::Release);
+        }
+        return true;
+    }
+    false
+}
+
+pub fn update_last_external_hwnd(own_pid: u32) {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
-            return None;
+            return;
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == own_pid {
-            return None;
+        if pid != 0 && pid != own_pid {
+            LAST_EXTERNAL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         }
-        Some(hwnd)
+    }
+}
+
+pub fn active_external_hwnd(own_pid: u32) -> Option<HWND> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if !hwnd.0.is_null() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 && pid != own_pid {
+                LAST_EXTERNAL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+                return Some(hwnd);
+            }
+        }
+        let cached = LAST_EXTERNAL_HWND.load(Ordering::Relaxed);
+        if cached != 0 {
+            let h = HWND(cached as *mut _);
+            if IsWindow(h).as_bool() {
+                return Some(h);
+            }
+        }
+        None
     }
 }
 
@@ -236,7 +345,7 @@ pub fn hide_active_window(own_pid: u32) -> Option<String> {
     Some("Window Minimized".into())
 }
 
-pub fn adjust_window_transparency(delta: i16, own_pid: u32) -> Option<String> {
+pub fn adjust_window_transparency(delta: i16, own_pid: u32, ghost_on_wheel: bool) -> Option<String> {
     let hwnd = active_external_hwnd(own_pid)?;
     unsafe {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
@@ -249,8 +358,19 @@ pub fn adjust_window_transparency(delta: i16, own_pid: u32) -> Option<String> {
         } else {
             let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED.0 as i32));
         }
-        let next = (cur_alpha as i16 + delta).clamp(55, 255) as u8;
+        let next = (cur_alpha as i16 + delta).clamp(40, 255) as u8;
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), next, LWA_ALPHA);
+        if ghost_on_wheel {
+            let cur_ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let new_ex = if next < 255 {
+                cur_ex | (WS_EX_TRANSPARENT.0 as i32)
+            } else {
+                cur_ex & !(WS_EX_TRANSPARENT.0 as i32)
+            };
+            if new_ex != cur_ex {
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex);
+            }
+        }
         let pct = ((next as f32 / 255.0) * 100.0).round() as u8;
         Some(format!("Opacity: {pct}%"))
     }
@@ -258,25 +378,37 @@ pub fn adjust_window_transparency(delta: i16, own_pid: u32) -> Option<String> {
 
 pub fn toggle_ghost_mode(own_pid: u32) -> Option<String> {
     unsafe {
-        let prev = LAST_GHOST_HWND.swap(0, Ordering::Relaxed);
-        if prev != 0 {
-            let hwnd = HWND(prev as *mut _);
+        let hwnd = active_external_hwnd(own_pid)?;
+        let key = hwnd.0 as isize;
+        let mut guard = GHOST_MAP.lock();
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.retain(|&h, _| IsWindow(HWND(h as *mut _)).as_bool());
+
+        if let Some(orig_alpha) = map.remove(&key) {
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
             let cleared = ex & !(WS_EX_TRANSPARENT.0 as i32);
             let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, cleared);
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), orig_alpha, LWA_ALPHA);
             play_beep_async(600, 55);
             return Some("Ghost Mode: Disabled".into());
         }
-        let hwnd = active_external_hwnd(own_pid)?;
+
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let mut cur_alpha = 255u8;
+        if (ex & (WS_EX_LAYERED.0 as i32)) != 0 {
+            let mut a = 0u8;
+            if GetLayeredWindowAttributes(hwnd, None, Some(&mut a), None).is_ok() && a > 0 {
+                cur_alpha = a;
+            }
+        }
+        let ghost_alpha = if cur_alpha < 255 { cur_alpha } else { 180 };
         let _ = SetWindowLongW(
             hwnd,
             GWL_EXSTYLE,
             ex | (WS_EX_LAYERED.0 as i32) | (WS_EX_TRANSPARENT.0 as i32),
         );
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 170, LWA_ALPHA);
-        LAST_GHOST_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), ghost_alpha, LWA_ALPHA);
+        map.insert(key, cur_alpha);
         play_beep_async(950, 55);
         Some("Ghost Mode: Click-Through ON".into())
     }
@@ -285,38 +417,39 @@ pub fn toggle_ghost_mode(own_pid: u32) -> Option<String> {
 pub fn toggle_window_shade(own_pid: u32) -> Option<String> {
     let hwnd = active_external_hwnd(own_pid)?;
     let key = hwnd.0 as isize;
-    let mut map_guard = SHADE_HEIGHTS.lock();
+    let mut map_guard = SHADE_SAVED.lock();
     let map = map_guard.get_or_insert_with(HashMap::new);
     unsafe {
-        if let Some(orig_h) = map.remove(&key) {
-            let mut rc = RECT::default();
-            if GetWindowRect(hwnd, &mut rc).is_ok() {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    rc.right - rc.left,
-                    orig_h,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
+        if let Some(orig_rc) = map.remove(&key) {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                orig_rc.left,
+                orig_rc.top,
+                orig_rc.right - orig_rc.left,
+                orig_rc.bottom - orig_rc.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             play_beep_async(650, 45);
             Some("Window Unrolled".into())
         } else {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
             let mut rc = RECT::default();
             GetWindowRect(hwnd, &mut rc).ok()?;
             let h = rc.bottom - rc.top;
-            if h > 48 {
-                map.insert(key, h);
+            let bar_h = (GetSystemMetrics(SM_CYCAPTION) + 2 * GetSystemMetrics(SM_CYFRAME) + 4).max(32);
+            if h > bar_h + 12 {
+                map.insert(key, rc);
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    0,
-                    0,
+                    rc.left,
+                    rc.top,
                     rc.right - rc.left,
-                    36,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    bar_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 play_beep_async(900, 45);
                 Some("Window Rolled Up".into())
@@ -338,16 +471,19 @@ pub fn toggle_borderless_fullscreen(own_pid: u32) -> Option<String> {
             let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style);
             let _ = SetWindowPos(
                 hwnd,
-                HWND_NOTOPMOST,
+                None,
                 rc.left,
                 rc.top,
                 rc.right - rc.left,
                 rc.bottom - rc.top,
-                SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
             );
             play_beep_async(650, 50);
             Some("Borderless Fullscreen: OFF".into())
         } else {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
             let mut rc = RECT::default();
             GetWindowRect(hwnd, &mut rc).ok()?;
             let style = GetWindowLongW(hwnd, GWL_STYLE);
@@ -366,12 +502,12 @@ pub fn toggle_borderless_fullscreen(own_pid: u32) -> Option<String> {
             let _ = SetWindowLongW(hwnd, GWL_STYLE, new_style);
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
+                None,
                 mi.rcMonitor.left,
                 mi.rcMonitor.top,
                 mi.rcMonitor.right - mi.rcMonitor.left,
                 mi.rcMonitor.bottom - mi.rcMonitor.top,
-                SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
             );
             play_beep_async(950, 50);
             Some("Borderless Fullscreen: ON".into())
@@ -389,7 +525,7 @@ pub fn switch_virtual_desktop(dir: i32) -> Option<String> {
         }
         *guard = Some(Instant::now());
     }
-    let vk = if dir > 0 { 0x27 } else { 0x25 }; // Right / Left
+    let vk = if dir > 0 { 0x27 } else { 0x25 };
     send_hotkey_combo(&HotkeySpec {
         ctrl: true,
         alt: false,
@@ -398,6 +534,7 @@ pub fn switch_virtual_desktop(dir: i32) -> Option<String> {
         caps: false,
         vk,
     });
+    play_beep_async(750, 35);
     Some(if dir > 0 {
         "Virtual Desktop: Next (→)".into()
     } else {
@@ -405,12 +542,34 @@ pub fn switch_virtual_desktop(dir: i32) -> Option<String> {
     })
 }
 
-// ── Per-App WASAPI Audio Control ────────────────────────────────────────────
+// ── Per-App WASAPI Audio Control (multi-process exe-name fallback) ─────────
 
-fn with_active_app_audio_volume(
-    own_pid: u32,
-    mut f: impl FnMut(&ISimpleAudioVolume) -> Option<String>,
-) -> Option<String> {
+fn get_pid_exe_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if ok && size > 0 {
+            let full = String::from_utf16_lossy(&buf[..size as usize]);
+            Some(full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string())
+        } else {
+            None
+        }
+    }
+}
+
+fn collect_active_app_sessions(own_pid: u32) -> Option<(String, Vec<ISimpleAudioVolume>)> {
     let hwnd = active_external_hwnd(own_pid)?;
     let mut target_pid = 0u32;
     unsafe {
@@ -419,52 +578,97 @@ fn with_active_app_audio_volume(
     if target_pid == 0 {
         return None;
     }
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
-        let mgr: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
-        let sessions = mgr.GetSessionEnumerator().ok()?;
-        let count = sessions.GetCount().ok()?;
-        for i in 0..count {
-            let Ok(ctrl) = sessions.GetSession(i) else {
-                continue;
-            };
-            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
-                continue;
-            };
-            if let Ok(pid) = ctrl2.GetProcessId() {
-                if pid == target_pid {
-                    if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
-                        return f(&vol);
+    let target_exe = get_pid_exe_name(target_pid).unwrap_or_else(|| format!("PID {target_pid}"));
+    let target_exe_low = target_exe.to_ascii_lowercase();
+
+    let (exact, by_name) = unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let did_init = hr.is_ok();
+        let mut exact = Vec::new();
+        let mut by_name = Vec::new();
+        if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+            &MMDeviceEnumerator,
+            None,
+            CLSCTX_ALL,
+        ) {
+            if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                if let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+                    if let Ok(sessions) = mgr.GetSessionEnumerator() {
+                        let count = sessions.GetCount().unwrap_or(0);
+                        for i in 0..count {
+                            let Ok(ctrl) = sessions.GetSession(i) else { continue };
+                            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+                            let Ok(pid) = ctrl2.GetProcessId() else { continue };
+                            let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() else { continue };
+                            if pid == target_pid {
+                                exact.push(vol);
+                            } else if !target_exe_low.is_empty() {
+                                if let Some(name) = get_pid_exe_name(pid) {
+                                    if name.to_ascii_lowercase() == target_exe_low {
+                                        by_name.push(vol);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-    }
-    None
+        if did_init {
+            CoUninitialize();
+        }
+        (exact, by_name)
+    };
+
+    let matched = if !exact.is_empty() { exact } else { by_name };
+    Some((target_exe, matched))
 }
 
 pub fn adjust_active_app_volume(delta: f32, own_pid: u32) -> Option<String> {
-    with_active_app_audio_volume(own_pid, |vol| unsafe {
-        let cur = vol.GetMasterVolume().ok()?;
-        let next = (cur + delta).clamp(0.0, 1.0);
-        vol.SetMasterVolume(next, std::ptr::null()).ok()?;
-        Some(format!("App Volume: {}%", (next * 100.0).round() as u32))
-    })
+    let (proc_name, sessions) = collect_active_app_sessions(own_pid)?;
+    if sessions.is_empty() {
+        return Some(format!("{proc_name} (No active audio session)"));
+    }
+    let mut last_pct = 0u32;
+    for vol in sessions {
+        unsafe {
+            if let Ok(cur) = vol.GetMasterVolume() {
+                let next = (cur + delta).clamp(0.0, 1.0);
+                let _ = vol.SetMasterVolume(next, std::ptr::null());
+                // Auto-unmute when increasing volume above 0
+                if delta > 0.0 && next > 0.0 {
+                    if let Ok(muted) = vol.GetMute() {
+                        if muted.as_bool() {
+                            let _ = vol.SetMute(false, std::ptr::null());
+                        }
+                    }
+                }
+                last_pct = (next * 100.0).round() as u32;
+            }
+        }
+    }
+    Some(format!("{proc_name} Volume: {last_pct}%"))
 }
 
 pub fn toggle_active_app_mute(own_pid: u32) -> Option<String> {
-    with_active_app_audio_volume(own_pid, |vol| unsafe {
-        let muted = vol.GetMute().ok()?.as_bool();
-        vol.SetMute(!muted, std::ptr::null()).ok()?;
-        play_beep_async(if muted { 900 } else { 550 }, 45);
-        Some(if muted {
-            "Active App Unmuted".into()
-        } else {
-            "Active App Muted".into()
-        })
+    let (proc_name, sessions) = collect_active_app_sessions(own_pid)?;
+    if sessions.is_empty() {
+        return Some(format!("{proc_name} (No active audio session)"));
+    }
+    let any_unmuted = sessions.iter().any(|v| unsafe {
+        v.GetMute().map(|m| !m.as_bool()).unwrap_or(false)
+    });
+    let new_muted = any_unmuted;
+    for vol in sessions {
+        unsafe {
+            let _ = vol.SetMute(new_muted, std::ptr::null());
+        }
+    }
+    play_beep_async(if new_muted { 550 } else { 900 }, 45);
+    Some(if new_muted {
+        format!("{proc_name}: Muted")
+    } else {
+        format!("{proc_name}: Unmuted")
     })
 }
 
@@ -555,13 +759,33 @@ pub fn transform_text(input: &str, mode: &str) -> String {
             .map(|l| l.trim_end_matches([' ', '\t']))
             .collect::<Vec<_>>()
             .join("\n"),
+        "paste_plain" => input
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .trim()
+            .replace('\n', "\r\n"),
         _ => input.to_string(),
     }
 }
 
 pub fn transform_selected_text(mode: &str) -> Option<String> {
+    let own_pid = std::process::id();
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut pid = 0u32;
+        if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+        }
+        if pid == own_pid {
+            if let Some(ext) = active_external_hwnd(own_pid) {
+                let _ = SetForegroundWindow(ext);
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+    }
+
     let saved = get_clipboard_text();
-    let _ = set_clipboard_text("");
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
     send_hotkey_combo(&HotkeySpec {
         ctrl: true,
         alt: false,
@@ -570,9 +794,14 @@ pub fn transform_selected_text(mode: &str) -> Option<String> {
         caps: false,
         vk: b'C' as u16,
     });
-    std::thread::sleep(Duration::from_millis(120));
+    let wait_start = Instant::now();
+    while unsafe { GetClipboardSequenceNumber() } == seq_before
+        && wait_start.elapsed() < Duration::from_millis(350)
+    {
+        std::thread::sleep(Duration::from_millis(15));
+    }
     let txt = get_clipboard_text().unwrap_or_default();
-    if txt.is_empty() {
+    if txt.is_empty() || unsafe { GetClipboardSequenceNumber() } == seq_before {
         if let Some(prev) = saved {
             let _ = set_clipboard_text(&prev);
         }
@@ -731,10 +960,20 @@ pub fn capture_screen_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<
 }
 
 pub fn start_color_picker(format: String, event_tx: Sender<EngineEvent>) {
+    start_color_picker_for(format, ColorPickerTarget::SystemTools, event_tx);
+}
+
+pub fn start_color_picker_for(
+    initial_format: String,
+    target: ColorPickerTarget,
+    event_tx: Sender<EngineEvent>,
+) {
     if COLOR_PICKER_ACTIVE.swap(true, Ordering::Relaxed) {
-        COLOR_PICKER_ACTIVE.store(false, Ordering::Relaxed);
+        COLOR_PICKER_CMD.store(2, Ordering::Release);
         return;
     }
+    COLOR_PICKER_CMD.store(0, Ordering::Release);
+
     let _ = std::thread::Builder::new()
         .name("ahk-color-picker".into())
         .spawn(move || unsafe {
@@ -749,8 +988,13 @@ pub fn start_color_picker(format: String, event_tx: Sender<EngineEvent>) {
             };
             let _ = RegisterClassW(&wc);
 
-            let win_w = 166i32;
-            let win_h = 200i32;
+            let mut fmt_idx = COLOR_FORMATS
+                .iter()
+                .position(|f| f.eq_ignore_ascii_case(initial_format.trim()))
+                .unwrap_or(0);
+
+            let win_w = 186i32;
+            let win_h = 224i32;
             let Ok(hwnd) = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 cls,
@@ -793,8 +1037,8 @@ pub fn start_color_picker(format: String, event_tx: Sender<EngineEvent>) {
                 return;
             };
             let old_bmp = SelectObject(mem_dc, hbmp);
-            let font = CreateFontW(
-                -13,
+            let font_main = CreateFontW(
+                -12,
                 0,
                 0,
                 0,
@@ -809,24 +1053,32 @@ pub fn start_color_picker(format: String, event_tx: Sender<EngineEvent>) {
                 0,
                 w!("Consolas"),
             );
-            let old_font = SelectObject(mem_dc, font);
+            let font_sm = CreateFontW(
+                -10,
+                0,
+                0,
+                0,
+                FW_BOLD.0 as i32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                CLEARTYPE_QUALITY.0 as u32,
+                0,
+                w!("Segoe UI"),
+            );
             let _ = SetBkMode(mem_dc, TRANSPARENT);
-            let _ = SetTextColor(mem_dc, COLORREF(0x00F5F5F5));
 
             let mut msg = MSG::default();
-            // Wait for trigger key/button release briefly so we don't immediately pick on entry
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(80));
+            COLOR_PICKER_CMD.store(0, Ordering::Release);
 
             while COLOR_PICKER_ACTIVE.load(Ordering::Relaxed) {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
-                }
-
-                if (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0
-                    || (GetAsyncKeyState(0x02) as u16 & 0x8000) != 0
-                {
-                    break;
                 }
 
                 let mut pt = POINT::default();
@@ -839,18 +1091,47 @@ pub fn start_color_picker(format: String, event_tx: Sender<EngineEvent>) {
                     (0, 0, 0)
                 };
 
+                let cmd = COLOR_PICKER_CMD.swap(0, Ordering::AcqRel);
+                if cmd == 2 {
+                    break;
+                } else if cmd == 3 {
+                    fmt_idx = (fmt_idx + 1) % COLOR_FORMATS.len();
+                    let new_fmt = COLOR_FORMATS[fmt_idx].to_string();
+                    play_beep_async(820, 30);
+                    let _ = event_tx.send(EngineEvent::ColorFormatChanged(new_fmt));
+                } else if cmd == 1 {
+                    let hex = format!("#{cr:02X}{cg:02X}{cb:02X}");
+                    let fmt_name = COLOR_FORMATS[fmt_idx];
+                    let formatted = format_color_rgb(cr, cg, cb, fmt_name);
+                    let _ = set_clipboard_text(&formatted);
+                    play_beep_async(1050, 55);
+                    let _ = event_tx.send(EngineEvent::ColorPicked {
+                        hex,
+                        formatted: formatted.clone(),
+                        x: pt.x,
+                        y: pt.y,
+                        target,
+                    });
+                    let _ = event_tx.send(EngineEvent::StatusToast(format!(
+                        "Copied color: {formatted}"
+                    )));
+                    break;
+                }
+
                 let pixels = std::slice::from_raw_parts_mut(
                     bits as *mut u8,
                     (win_w * win_h * 4) as usize,
                 );
-                // Dark frame background
                 for px in pixels.chunks_exact_mut(4) {
                     px[0] = 28;
                     px[1] = 26;
                     px[2] = 24;
                     px[3] = 248;
                 }
-                // 15x15 magnified grid (10px cells)
+
+                // 15x15 magnified grid (10px cells) with subtle grid lines & dual black+white center reticle
+                let grid_ox = 18i32;
+                let grid_oy = 8i32;
                 if let Some(ref c) = cap {
                     for gy in 0..15i32 {
                         for gx in 0..15i32 {
@@ -858,16 +1139,29 @@ pub fn start_color_picker(format: String, event_tx: Sender<EngineEvent>) {
                             let (b, g, r) = (c[si], c[si + 1], c[si + 2]);
                             for py in 0..10i32 {
                                 for px in 0..10i32 {
-                                    let dx = 8 + gx * 10 + px;
-                                    let dy = 8 + gy * 10 + py;
+                                    let dx = grid_ox + gx * 10 + px;
+                                    let dy = grid_oy + gy * 10 + py;
                                     let di = ((dy * win_w + dx) * 4) as usize;
-                                    let is_center = gx == 7
+                                    let outer_ret = gx == 7
                                         && gy == 7
                                         && (px == 0 || px == 9 || py == 0 || py == 9);
-                                    if is_center {
+                                    let inner_ret = gx == 7
+                                        && gy == 7
+                                        && !outer_ret
+                                        && (px == 1 || px == 8 || py == 1 || py == 8);
+                                    let grid_line = px == 0 || py == 0;
+                                    if outer_ret {
+                                        pixels[di] = 0;
+                                        pixels[di + 1] = 0;
+                                        pixels[di + 2] = 0;
+                                    } else if inner_ret {
                                         pixels[di] = 255;
                                         pixels[di + 1] = 255;
                                         pixels[di + 2] = 255;
+                                    } else if grid_line {
+                                        pixels[di] = ((b as u16 * 3 + 40) / 4) as u8;
+                                        pixels[di + 1] = ((g as u16 * 3 + 40) / 4) as u8;
+                                        pixels[di + 2] = ((r as u16 * 3 + 40) / 4) as u8;
                                     } else {
                                         pixels[di] = b;
                                         pixels[di + 1] = g;
@@ -879,9 +1173,10 @@ pub fn start_color_picker(format: String, event_tx: Sender<EngineEvent>) {
                         }
                     }
                 }
+
                 // Swatch bar
-                for y in 166..190i32 {
-                    for x in 8..32i32 {
+                for y in 166..196i32 {
+                    for x in 10..34i32 {
                         let di = ((y * win_w + x) * 4) as usize;
                         pixels[di] = cb;
                         pixels[di + 1] = cg;
@@ -890,31 +1185,87 @@ pub fn start_color_picker(format: String, event_tx: Sender<EngineEvent>) {
                     }
                 }
 
-                let label = format!("#{cr:02X}{cg:02X}{cb:02X}");
-                let mut wide: Vec<u16> = label.encode_utf16().collect();
-                let mut rc = RECT {
+                let cur_fmt = COLOR_FORMATS[fmt_idx];
+                let primary_lbl = format_color_rgb(cr, cg, cb, cur_fmt);
+                let secondary_lbl = if cur_fmt == "HEX" {
+                    format!("RGB: {cr},{cg},{cb}")
+                } else {
+                    format!("HEX: #{cr:02X}{cg:02X}{cb:02X}")
+                };
+
+                let old_f = SelectObject(mem_dc, font_main);
+                let _ = SetTextColor(mem_dc, COLORREF(0x00F8F8F8));
+                let mut w1: Vec<u16> = primary_lbl.encode_utf16().collect();
+                let mut r1 = RECT {
                     left: 38,
                     top: 164,
                     right: win_w - 6,
-                    bottom: 192,
+                    bottom: 184,
                 };
                 let _ = DrawTextW(
                     mem_dc,
-                    &mut wide,
-                    &mut rc,
+                    &mut w1,
+                    &mut r1,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
-                // Force opaque alpha on text area
-                for y in 164..192i32 {
-                    for x in 38..(win_w - 6) {
+
+                SelectObject(mem_dc, font_sm);
+                let _ = SetTextColor(mem_dc, COLORREF(0x00BDBDBD));
+                let mut w2: Vec<u16> = secondary_lbl.encode_utf16().collect();
+                let mut r2 = RECT {
+                    left: 38,
+                    top: 182,
+                    right: win_w - 6,
+                    bottom: 198,
+                };
+                let _ = DrawTextW(
+                    mem_dc,
+                    &mut w2,
+                    &mut r2,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                let hint = format!("[Space] {cur_fmt}  •  [Esc] Cancel");
+                let mut w3: Vec<u16> = hint.encode_utf16().collect();
+                let mut r3 = RECT {
+                    left: 4,
+                    top: 200,
+                    right: win_w - 4,
+                    bottom: 220,
+                };
+                let _ = DrawTextW(
+                    mem_dc,
+                    &mut w3,
+                    &mut r3,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                SelectObject(mem_dc, old_f);
+
+                for y in 164..win_h {
+                    for x in 0..win_w {
                         pixels[((y * win_w + x) * 4 + 3) as usize] = 255;
                     }
                 }
 
-                let pt_dst = POINT {
-                    x: pt.x + 22,
-                    y: pt.y + 22,
+                // Clamp / flip loupe inside current monitor work area so it never clips off-screen
+                let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
                 };
+                let (mut lx, mut ly) = (pt.x + 22, pt.y + 22);
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    if lx + win_w > mi.rcWork.right {
+                        lx = pt.x - win_w - 18;
+                    }
+                    if ly + win_h > mi.rcWork.bottom {
+                        ly = pt.y - win_h - 18;
+                    }
+                    lx = lx.clamp(mi.rcWork.left, (mi.rcWork.right - win_w).max(mi.rcWork.left));
+                    ly = ly.clamp(mi.rcWork.top, (mi.rcWork.bottom - win_h).max(mi.rcWork.top));
+                }
+
+                let pt_dst = POINT { x: lx, y: ly };
                 let sz = SIZE {
                     cx: win_w,
                     cy: win_h,
@@ -938,38 +1289,22 @@ pub fn start_color_picker(format: String, event_tx: Sender<EngineEvent>) {
                     ULW_ALPHA,
                 );
 
-                if (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 {
-                    let hex = format!("#{cr:02X}{cg:02X}{cb:02X}");
-                    let formatted = format_color_rgb(cr, cg, cb, &format);
-                    let _ = set_clipboard_text(&formatted);
-                    play_beep_async(1050, 55);
-                    let _ = event_tx.send(EngineEvent::ColorPicked {
-                        hex,
-                        formatted: formatted.clone(),
-                        x: pt.x,
-                        y: pt.y,
-                    });
-                    let _ = event_tx.send(EngineEvent::StatusToast(format!(
-                        "Copied color: {formatted}"
-                    )));
-                    break;
-                }
-
                 std::thread::sleep(Duration::from_millis(16));
             }
 
-            SelectObject(mem_dc, old_font);
-            let _ = DeleteObject(font);
             SelectObject(mem_dc, old_bmp);
+            let _ = DeleteObject(font_main);
+            let _ = DeleteObject(font_sm);
             let _ = DeleteObject(hbmp);
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
             let _ = DestroyWindow(hwnd);
             COLOR_PICKER_ACTIVE.store(false, Ordering::Relaxed);
+            COLOR_PICKER_CMD.store(0, Ordering::Release);
         });
 }
 
-// ── Interactive Screen Region Selector & Instant Screen OCR ─────────────────
+// ── Interactive Screen Region Selector (with live amber drag box!) ──────────
 
 struct RegionSelectState {
     dragging: bool,
@@ -977,6 +1312,8 @@ struct RegionSelectState {
     start_y: i32,
     cur_x: i32,
     cur_y: i32,
+    origin_x: i32,
+    origin_y: i32,
     done: bool,
     cancelled: bool,
 }
@@ -987,6 +1324,8 @@ static REGION_SEL: Mutex<RegionSelectState> = Mutex::new(RegionSelectState {
     start_y: 0,
     cur_x: 0,
     cur_y: 0,
+    origin_x: 0,
+    origin_y: 0,
     done: false,
     cancelled: false,
 });
@@ -1016,6 +1355,8 @@ unsafe extern "system" fn region_wnd_proc(
             st.start_y = pt.y;
             st.cur_x = pt.x;
             st.cur_y = pt.y;
+            drop(st);
+            let _ = InvalidateRect(hwnd, None, true);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -1025,7 +1366,75 @@ unsafe extern "system" fn region_wnd_proc(
                 let _ = GetCursorPos(&mut pt);
                 st.cur_x = pt.x;
                 st.cur_y = pt.y;
+                drop(st);
+                let _ = InvalidateRect(hwnd, None, true);
             }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let bg_brush = CreateSolidBrush(COLORREF(0x00181818));
+            let _ = FillRect(hdc, &ps.rcPaint, bg_brush);
+            let _ = DeleteObject(bg_brush);
+
+            let st = REGION_SEL.lock();
+            if st.dragging {
+                let x1 = st.start_x.min(st.cur_x) - st.origin_x;
+                let y1 = st.start_y.min(st.cur_y) - st.origin_y;
+                let x2 = st.start_x.max(st.cur_x) - st.origin_x;
+                let y2 = st.start_y.max(st.cur_y) - st.origin_y;
+                let w = (x2 - x1).max(0);
+                let h = (y2 - y1).max(0);
+
+                // Amber selection fill & crisp border
+                let sel_brush = CreateSolidBrush(COLORREF(0x000677D9)); // BGR for #D97706
+                let pen = CreatePen(PS_SOLID, 3, COLORREF(0x0033B5FF));
+                let old_b = SelectObject(hdc, sel_brush);
+                let old_p = SelectObject(hdc, pen);
+                let _ = Rectangle(hdc, x1, y1, x2, y2);
+                SelectObject(hdc, old_b);
+                SelectObject(hdc, old_p);
+                let _ = DeleteObject(sel_brush);
+                let _ = DeleteObject(pen);
+
+                let font = CreateFontW(
+                    -16,
+                    0,
+                    0,
+                    0,
+                    FW_BOLD.0 as i32,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY.0 as u32,
+                    0,
+                    w!("Segoe UI"),
+                );
+                let old_f = SelectObject(hdc, font);
+                let _ = SetBkMode(hdc, TRANSPARENT);
+                let _ = SetTextColor(hdc, COLORREF(0x00FFFFFF));
+                let lbl = format!("{w} × {h}");
+                let mut wide: Vec<u16> = lbl.encode_utf16().collect();
+                let mut tr = RECT {
+                    left: x1,
+                    top: (y1 - 24).max(0),
+                    right: (x1 + 140).max(x2),
+                    bottom: y1.max(24),
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut wide,
+                    &mut tr,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                SelectObject(hdc, old_f);
+                let _ = DeleteObject(font);
+            }
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -1061,18 +1470,26 @@ pub fn select_screen_region_blocking() -> Option<(i32, i32, i32, i32)> {
     if REGION_PICKER_ACTIVE.swap(true, Ordering::Relaxed) {
         return None;
     }
-    *REGION_SEL.lock() = RegionSelectState {
-        dragging: false,
-        start_x: 0,
-        start_y: 0,
-        cur_x: 0,
-        cur_y: 0,
-        done: false,
-        cancelled: false,
-    };
 
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+        *REGION_SEL.lock() = RegionSelectState {
+            dragging: false,
+            start_x: 0,
+            start_y: 0,
+            cur_x: 0,
+            cur_y: 0,
+            origin_x: vx,
+            origin_y: vy,
+            done: false,
+            cancelled: false,
+        };
+
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let cls = w!("AutoHotKeyboardRegionOverlay");
         let wc = WNDCLASSW {
@@ -1083,11 +1500,6 @@ pub fn select_screen_region_blocking() -> Option<(i32, i32, i32, i32)> {
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
-
-        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
 
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
@@ -1106,7 +1518,7 @@ pub fn select_screen_region_blocking() -> Option<(i32, i32, i32, i32)> {
             REGION_PICKER_ACTIVE.store(false, Ordering::Relaxed);
             return None;
         };
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 75, LWA_ALPHA);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 105, LWA_ALPHA);
         let _ = ShowWindow(hwnd, SW_SHOW);
 
         let mut msg = MSG::default();
@@ -1269,7 +1681,7 @@ pub fn trigger_sleep_or_hibernate(hibernate: bool, delay_minutes: u32, event_tx:
                     seconds_left: left,
                     mode: mode.clone(),
                 });
-                if left <= 5 || (left <= 30 && left % 10 == 0) {
+                if left <= 5 || (left <= 30 && left % 10 == 0) || (left > 30 && left % 60 == 0) {
                     play_beep_async(950, 35);
                 }
             }
@@ -1297,9 +1709,17 @@ fn execute_suspend_now(hibernate: bool) {
 
 // ── Shared Action Dispatcher (Gestures, Hot Corners, Radial Menu, Scanner) ─
 
+fn strip_repeated_prefix<'a>(s: &'a str, prefix: &str) -> &'a str {
+    let mut cur = s;
+    while let Some(rest) = cur.strip_prefix(prefix) {
+        cur = rest;
+    }
+    cur
+}
+
 pub fn execute_system_action(action_id: &str, source_label: &str, ctx: &SystemActionContext) {
     let act = action_id.trim();
-    if act.is_empty() || act.eq_ignore_ascii_case("None") {
+    if act.is_empty() || act.eq_ignore_ascii_case("none") {
         return;
     }
 
@@ -1324,8 +1744,12 @@ pub fn execute_system_action(action_id: &str, source_label: &str, ctx: &SystemAc
         "LockWorkstation" => unsafe {
             let _ = LockWorkStation();
         },
-        "Sleep" => trigger_sleep_or_hibernate(false, 0, ctx.event_tx.clone()),
-        "Hibernate" => trigger_sleep_or_hibernate(true, 0, ctx.event_tx.clone()),
+        "Sleep" | "Suspend" => {
+            trigger_sleep_or_hibernate(false, ctx.sleep_timer_min, ctx.event_tx.clone())
+        }
+        "Hibernate" => {
+            trigger_sleep_or_hibernate(true, ctx.sleep_timer_min, ctx.event_tx.clone())
+        }
         "MuteVolume" => toggle_master_mute(),
         "VolumeUp" => {
             send_vk_tap(0xAF);
@@ -1363,6 +1787,11 @@ pub fn execute_system_action(action_id: &str, source_label: &str, ctx: &SystemAc
         "NewTab" => send_combo(true, false, false, false, b'T' as u16),
         "CloseTab" => send_combo(true, false, false, false, b'W' as u16),
         "ReopenTab" => send_combo(true, false, true, false, b'T' as u16),
+        "DuplicateTab" => {
+            send_combo(false, true, false, false, b'D' as u16);
+            std::thread::sleep(Duration::from_millis(35));
+            send_combo(false, true, false, false, 0x0D);
+        }
         "NextTab" => send_combo(true, false, false, false, 0x09),
         "PrevTab" => send_combo(true, false, true, false, 0x09),
         "ReloadPage" => send_combo(true, false, false, false, 0x74),
@@ -1370,7 +1799,7 @@ pub fn execute_system_action(action_id: &str, source_label: &str, ctx: &SystemAc
         "EmojiPicker" => send_combo(false, false, false, true, 0xBE),
         "PastePlainText" => {
             if let Some(txt) = get_clipboard_text() {
-                let cleaned = transform_text(&txt, "clean");
+                let cleaned = transform_text(&txt, "paste_plain");
                 let _ = set_clipboard_text(&cleaned);
                 send_combo(true, false, false, false, b'V' as u16);
             }
@@ -1401,38 +1830,32 @@ pub fn execute_system_action(action_id: &str, source_label: &str, ctx: &SystemAc
         }
         other => {
             if other.starts_with("al-") {
-                if let Some((_, name, target)) = ctx
-                    .app_launchers
-                    .iter()
-                    .find(|(id, _, _)| id == other || other.ends_with(id))
-                {
+                let core_id = strip_repeated_prefix(other, "al-");
+                if let Some((_, name, target)) = ctx.app_launchers.iter().find(|(id, _, _)| {
+                    strip_repeated_prefix(id, "al-") == core_id || id == other
+                }) {
                     let _ = launch_target(target);
                     toast = Some(format!("{source_label} → {name}"));
                 }
             } else if other.starts_with("macro-") {
-                if let Some((_, name, steps)) = ctx
-                    .macros
-                    .iter()
-                    .find(|(id, _, _)| id == other || other.ends_with(id))
-                {
+                let core_id = strip_repeated_prefix(other, "macro-");
+                if let Some((_, name, steps)) = ctx.macros.iter().find(|(id, _, _)| {
+                    strip_repeated_prefix(id, "macro-") == core_id || id == other
+                }) {
                     let steps_c = steps.clone();
+                    let stop = Arc::new(AtomicBool::new(false));
                     std::thread::spawn(move || {
-                        for s in steps_c {
-                            if s.action.eq_ignore_ascii_case("Delay") {
-                                std::thread::sleep(Duration::from_millis(s.delay.max(5) as u64));
-                            } else if let Some(spec) = parse_hotkey(&s.key) {
-                                if s.action.eq_ignore_ascii_case("Down") {
-                                    send_vk_down(spec.vk);
-                                } else if s.action.eq_ignore_ascii_case("Up") {
-                                    send_vk_up(spec.vk);
-                                } else {
-                                    send_vk_tap(spec.vk);
-                                }
-                                std::thread::sleep(Duration::from_millis(s.delay.max(5) as u64));
-                            }
-                        }
+                        play_macro_steps(&steps_c, &stop);
                     });
                     toast = Some(format!("{source_label} → {name}"));
+                }
+            } else if other.starts_with("ms-") {
+                let core_id = strip_repeated_prefix(other, "ms-");
+                if let Some(script) = ctx.mouse_scripts.iter().find(|s| {
+                    strip_repeated_prefix(&s.id, "ms-") == core_id || s.id == other
+                }) {
+                    play_mouse_script_item(script, ctx.accent_rgb, ctx.event_tx.clone());
+                    toast = Some(format!("{source_label} → {}", script.name));
                 }
             }
         }
@@ -1472,5 +1895,17 @@ mod tests {
         assert_eq!(transform_text("HeLLo", "lower"), "hello");
         assert_eq!(transform_text("hello world-test", "title"), "Hello World-Test");
         assert_eq!(transform_text("a   \r\nb\t \n", "clean"), "a\nb");
+        assert_eq!(transform_text("  a\nb  ", "paste_plain"), "a\r\nb");
+    }
+
+    #[test]
+    fn action_labels_handle_case_and_new_actions() {
+        assert_eq!(action_short_label("none"), "Empty");
+        assert_eq!(action_short_label("None"), "Empty");
+        assert_eq!(action_friendly_name("none"), "Disabled");
+        assert_eq!(action_short_label("DuplicateTab"), "Dup Tab");
+        assert_eq!(action_short_label("EmojiPicker"), "Emoji");
+        assert_eq!(action_short_label("Sleep"), "Sleep");
+        assert_eq!(action_short_label("Hibernate"), "Hibernate");
     }
 }

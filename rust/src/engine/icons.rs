@@ -1,14 +1,21 @@
+use crate::config::AppConfig;
 use image::RgbaImage;
 use std::collections::VecDeque;
 use std::path::Path;
 use windows::core::HSTRING;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HBITMAP, HDC,
 };
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_READ,
+};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO,
+    DestroyIcon, GetClassLongPtrW, GetIconInfo, PrivateExtractIconsW, SendMessageTimeoutW,
+    GCLP_HICON, GCLP_HICONSM, HICON, ICONINFO, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG, WM_GETICON,
 };
 
 pub fn extract_exe_icon_to_png(exe_path: &Path, out_png: &Path) -> bool {
@@ -64,6 +71,133 @@ pub fn extract_exe_icon_to_png(exe_path: &Path, out_png: &Path) -> bool {
     }
 }
 
+/// Fallback: extracts an icon directly from an open window handle (`WM_GETICON` / `GCLP_HICON`).
+pub fn extract_window_icon_to_png(hwnd: HWND, out_png: &Path) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let mut raw_icon: usize = 0;
+        for icon_type in [ICON_BIG, ICON_SMALL2] {
+            let mut res: usize = 0;
+            let ok = SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(icon_type as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                150,
+                Some(&mut res),
+            );
+            if ok.0 != 0 && res != 0 {
+                raw_icon = res;
+                break;
+            }
+        }
+        if raw_icon == 0 {
+            let v = GetClassLongPtrW(hwnd, GCLP_HICON);
+            if v != 0 {
+                raw_icon = v;
+            } else {
+                raw_icon = GetClassLongPtrW(hwnd, GCLP_HICONSM);
+            }
+        }
+        if raw_icon == 0 {
+            return false;
+        }
+        // Do NOT DestroyIcon on shared window/class icons.
+        hicon_to_png(HICON(raw_icon as *mut _), out_png)
+    }
+}
+
+/// Attempts to locate an executable via Windows `App Paths` registry keys.
+pub fn resolve_app_path_from_registry(exe_name: &str) -> Option<String> {
+    let mut clean = exe_name.trim().to_string();
+    if clean.is_empty() {
+        return None;
+    }
+    if !clean.to_ascii_lowercase().ends_with(".exe") {
+        clean.push_str(".exe");
+    }
+    let sub = format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{clean}");
+    let h_sub = HSTRING::from(&sub);
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(hive, &h_sub, 0, KEY_READ, &mut hkey).is_ok() {
+                let mut buf = vec![0u8; 1024];
+                let mut len = buf.len() as u32;
+                let res = RegQueryValueExW(
+                    hkey,
+                    None,
+                    None,
+                    None,
+                    Some(buf.as_mut_ptr()),
+                    Some(&mut len),
+                );
+                let _ = RegCloseKey(hkey);
+                if res.is_ok() && len >= 2 {
+                    let u16s = std::slice::from_raw_parts(
+                        buf.as_ptr() as *const u16,
+                        (len as usize) / 2,
+                    );
+                    let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+                    let s = String::from_utf16_lossy(&u16s[..end])
+                        .trim()
+                        .trim_matches('"')
+                        .to_string();
+                    if !s.is_empty() && Path::new(&s).exists() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Ensures every non-default profile with a resolvable executable has a cached PNG icon.
+pub fn ensure_all_profile_icons(config: &AppConfig, icons_dir: &Path) {
+    let _ = std::fs::create_dir_all(icons_dir);
+    for summary in config.profile_summaries() {
+        if summary.is_default {
+            continue;
+        }
+        let target_png = icons_dir.join(format!("{}.png", summary.key));
+        if target_png.exists() {
+            continue;
+        }
+        for raw_exe in summary.target_exe.split([',', ';', '|']) {
+            let tok = raw_exe.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let p = Path::new(tok);
+            if p.exists() && extract_exe_icon_to_png(p, &target_png) {
+                break;
+            }
+            if let Some(found) = resolve_app_path_from_registry(tok) {
+                if extract_exe_icon_to_png(Path::new(&found), &target_png) {
+                    break;
+                }
+            }
+            // Check stem.png already cached by running app scan
+            let stem = tok
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(tok)
+                .strip_suffix(".exe")
+                .or_else(|| tok.rsplit(['\\', '/']).next().unwrap_or(tok).strip_suffix(".EXE"))
+                .unwrap_or(tok);
+            let stem_png = icons_dir.join(format!("{stem}.png"));
+            if stem_png.exists() && stem_png != target_png {
+                let _ = std::fs::copy(&stem_png, &target_png);
+                break;
+            }
+        }
+    }
+}
+
 unsafe fn hicon_to_png(hicon: HICON, out_png: &Path) -> bool {
     let mut ii = ICONINFO::default();
     if GetIconInfo(hicon, &mut ii).is_err() {
@@ -113,6 +247,34 @@ unsafe fn hicon_to_png(hicon: HICON, out_png: &Path) -> bool {
         &mut bi,
         DIB_RGB_COLORS,
     );
+
+    let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
+    let mut mask_bgra = Vec::new();
+    if !has_alpha && !hbm_mask.0.is_null() {
+        mask_bgra.resize((w * h * 4) as usize, 0u8);
+        let mut bi_mask = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = GetDIBits(
+            hdc,
+            hbm_mask,
+            0,
+            h,
+            Some(mask_bgra.as_mut_ptr() as *mut _),
+            &mut bi_mask,
+            DIB_RGB_COLORS,
+        );
+    }
+
     let _ = ReleaseDC(None, hdc);
     let _ = DeleteObject(hbm_color);
     if !hbm_mask.0.is_null() {
@@ -122,13 +284,20 @@ unsafe fn hicon_to_png(hicon: HICON, out_png: &Path) -> bool {
         return false;
     }
 
-    let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
     let mut rgba = vec![0u8; (w * h * 4) as usize];
-    for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+    for (i, (src, dst)) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)).enumerate() {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];
-        dst[3] = if has_alpha { src[3] } else { 255 };
+        if has_alpha {
+            dst[3] = src[3];
+        } else if !mask_bgra.is_empty() {
+            // In AND mask, white (0xFF) = transparent pixel, black (0x00) = opaque pixel.
+            let m = mask_bgra[i * 4];
+            dst[3] = if m > 127 { 0 } else { 255 };
+        } else {
+            dst[3] = 255;
+        }
     }
 
     clean_white_corners(&mut rgba, w as usize, h as usize);

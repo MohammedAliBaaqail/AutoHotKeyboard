@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,90 @@ pub fn next_unique_id(prefix: &str) -> String {
     format!("{prefix}-{ms}")
 }
 
+fn value_to_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+macro_rules! tolerant_num_de {
+    ($fn_name:ident, $ty:ty, $fallback:expr) => {
+        pub fn $fn_name<'de, D>(deserializer: D) -> Result<$ty, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let opt = Option::<Value>::deserialize(deserializer)?;
+            Ok(opt
+                .as_ref()
+                .and_then(value_to_f64)
+                .map(|f| f.round() as $ty)
+                .unwrap_or($fallback))
+        }
+    };
+}
+
+tolerant_num_de!(de_u8_radius, u8, default_radius());
+tolerant_num_de!(de_u8_distance, u8, default_distance());
+tolerant_num_de!(de_u8_light_intensity, u8, default_light_intensity());
+tolerant_num_de!(de_u8_dark_intensity, u8, default_dark_intensity());
+tolerant_num_de!(de_u8_intensity, u8, default_intensity());
+tolerant_num_de!(de_u8_blur, u8, default_blur());
+tolerant_num_de!(de_u8_cps, u8, default_ac_cps());
+tolerant_num_de!(de_u8_opacity, u8, default_wm_opacity());
+tolerant_num_de!(de_u8_corner_size, u8, default_mg_corner_size());
+tolerant_num_de!(de_u8_slice_count, u8, default_rm_slice_count());
+tolerant_num_de!(de_u8_pixel_var, u8, default_ss_pixel_var());
+tolerant_num_de!(de_u8_image_var, u8, default_ss_image_var());
+tolerant_num_de!(de_u32_zero, u32, 0);
+tolerant_num_de!(de_u32_macro_delay, u32, default_macro_delay());
+tolerant_num_de!(de_u32_repeat_interval, u32, default_repeat_interval());
+tolerant_num_de!(de_u32_dwell, u32, default_mg_dwell());
+tolerant_num_de!(de_u32_timeout, u32, default_mg_timeout());
+tolerant_num_de!(de_u32_threshold, u32, default_mg_threshold());
+tolerant_num_de!(de_u32_rm_radius, u32, default_rm_radius());
+tolerant_num_de!(de_u32_scan_rate, u32, default_ss_scan_rate());
+tolerant_num_de!(de_u32_debounce, u32, default_ss_debounce());
+tolerant_num_de!(de_u32_polling, u32, default_polling_rate());
+tolerant_num_de!(de_u32_one, u32, 1);
+tolerant_num_de!(de_i32_zero, i32, 0);
+tolerant_num_de!(de_i32_x2, i32, default_rb_x2());
+tolerant_num_de!(de_i32_y2, i32, default_rb_y2());
+
+pub fn de_f32_speed<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    Ok(opt
+        .as_ref()
+        .and_then(value_to_f64)
+        .map(|f| (f as f32).clamp(0.1, 100.0))
+        .unwrap_or(1.0))
+}
+
+pub fn de_f32_zero<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    Ok(opt
+        .as_ref()
+        .and_then(value_to_f64)
+        .map(|f| f as f32)
+        .unwrap_or(0.0))
+}
+
+pub fn de_opt_i32<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    Ok(opt.as_ref().and_then(value_to_f64).map(|f| f.round() as i32))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomThemePreset {
@@ -21,18 +105,22 @@ pub struct CustomThemePreset {
     pub bg_color: String,
     #[serde(default = "default_accent_color")]
     pub accent_color: String,
-    #[serde(default = "default_radius")]
+    #[serde(default = "default_radius", deserialize_with = "de_u8_radius")]
     pub radius: u8,
-    #[serde(default = "default_distance")]
+    #[serde(default = "default_distance", deserialize_with = "de_u8_distance")]
     pub distance: u8,
-    #[serde(default = "default_light_intensity")]
+    #[serde(default = "default_light_intensity", deserialize_with = "de_u8_light_intensity")]
     pub light_intensity: u8,
-    #[serde(default = "default_dark_intensity")]
+    #[serde(default = "default_dark_intensity", deserialize_with = "de_u8_dark_intensity")]
     pub dark_intensity: u8,
-    #[serde(default = "default_blur")]
+    #[serde(default = "default_blur", deserialize_with = "de_u8_blur")]
     pub blur: u8,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+fn default_profile_notif_mode() -> String {
+    "both".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,22 +130,55 @@ pub struct ThemeConfig {
     pub bg_color: String,
     #[serde(default = "default_accent_color")]
     pub accent_color: String,
-    #[serde(default = "default_radius")]
+    #[serde(default = "default_radius", deserialize_with = "de_u8_radius")]
     pub radius: u8,
-    #[serde(default = "default_distance")]
+    #[serde(default = "default_distance", deserialize_with = "de_u8_distance")]
     pub distance: u8,
-    #[serde(default = "default_light_intensity")]
+    #[serde(default = "default_light_intensity", deserialize_with = "de_u8_light_intensity")]
     pub light_intensity: u8,
-    #[serde(default = "default_dark_intensity")]
+    #[serde(default = "default_dark_intensity", deserialize_with = "de_u8_dark_intensity")]
     pub dark_intensity: u8,
-    #[serde(default = "default_intensity")]
+    #[serde(default = "default_intensity", deserialize_with = "de_u8_intensity")]
     pub intensity: u8,
-    #[serde(default = "default_blur")]
+    #[serde(default = "default_blur", deserialize_with = "de_u8_blur")]
     pub blur: u8,
+    #[serde(default)]
+    pub profile_notification_mode: String,
+    #[serde(default)]
+    pub osd_icon_only: Value,
     #[serde(default)]
     pub custom_presets: Vec<CustomThemePreset>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl ThemeConfig {
+    pub fn effective_notification_mode(&self) -> &str {
+        let m = self.profile_notification_mode.trim();
+        if !m.is_empty() {
+            return match m.to_ascii_lowercase().as_str() {
+                "icon" | "icon_only" => "icon",
+                "text" | "text_only" => "text",
+                "off" | "none" | "disabled" => "off",
+                _ => "both",
+            };
+        }
+        if value_to_bool(&self.osd_icon_only, false) {
+            "icon"
+        } else {
+            "both"
+        }
+    }
+    pub fn set_notification_mode(&mut self, mode: &str) {
+        let norm = match mode.trim().to_ascii_lowercase().as_str() {
+            "icon" | "icon_only" => "icon",
+            "text" | "text_only" => "text",
+            "off" | "none" | "disabled" => "off",
+            _ => "both",
+        };
+        self.profile_notification_mode = norm.to_string();
+        self.osd_icon_only = Value::from(if norm == "icon" { 1 } else { 0 });
+    }
 }
 
 impl Default for ThemeConfig {
@@ -71,6 +192,8 @@ impl Default for ThemeConfig {
             dark_intensity: default_dark_intensity(),
             intensity: default_intensity(),
             blur: default_blur(),
+            profile_notification_mode: default_profile_notif_mode(),
+            osd_icon_only: Value::from(0),
             custom_presets: Vec::new(),
             extra: Map::new(),
         }
@@ -198,7 +321,16 @@ fn default_wm_sleep_hk() -> String {
     "#s".to_string()
 }
 fn default_wm_sleep_mode() -> String {
-    "hibernate".to_string()
+    String::new()
+}
+fn default_polling_rate() -> u32 {
+    20
+}
+fn default_record_technique() -> String {
+    "hook".to_string()
+}
+fn default_mouse_origin() -> String {
+    "absolute".to_string()
 }
 fn default_mg_dwell() -> u32 {
     250
@@ -523,7 +655,7 @@ pub struct FolderCreatorItem {
     pub folder_paths: String,
     #[serde(default)]
     pub seed_files: String,
-    #[serde(default = "default_zero_val")]
+    #[serde(default = "default_enabled_val")]
     pub auto_open: Value,
     #[serde(default = "default_enabled_val")]
     pub enabled: Value,
@@ -541,7 +673,7 @@ impl FolderCreatorItem {
         self.enabled = Value::from(if on { 1 } else { 0 });
     }
     pub fn is_auto_open(&self) -> bool {
-        value_to_bool(&self.auto_open, false)
+        value_to_bool(&self.auto_open, true)
     }
     pub fn set_auto_open(&mut self, on: bool) {
         self.auto_open = Value::from(if on { 1 } else { 0 });
@@ -587,6 +719,100 @@ impl FolderCreatorSection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MouseRecordedEvent {
+    #[serde(default)]
+    pub t: String,
+    #[serde(default, deserialize_with = "de_u32_zero")]
+    pub dt: u32,
+    #[serde(default, deserialize_with = "de_i32_zero")]
+    pub x: i32,
+    #[serde(default, deserialize_with = "de_i32_zero")]
+    pub y: i32,
+    #[serde(default)]
+    pub btn: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MouseScriptItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub hotkey: String,
+    #[serde(default = "default_enabled_val")]
+    pub enabled: Value,
+    #[serde(default = "default_zero_val")]
+    pub forced_all_profiles: Value,
+    #[serde(default = "default_speed_one", deserialize_with = "de_f32_speed")]
+    pub speed: f32,
+    #[serde(default = "default_mouse_origin")]
+    pub origin_mode: String,
+    #[serde(default = "default_repeat_one", deserialize_with = "de_u32_one")]
+    pub repeat_count: u32,
+    #[serde(default = "default_zero_val")]
+    pub infinite: Value,
+    #[serde(default = "default_zero_val")]
+    pub clicks_only: Value,
+    #[serde(default = "default_zero_val")]
+    pub humanize: Value,
+    #[serde(default = "default_enabled_val")]
+    pub emergency_stop: Value,
+    #[serde(default, deserialize_with = "de_u32_zero")]
+    pub countdown: u32,
+    #[serde(default)]
+    pub events: Vec<MouseRecordedEvent>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+fn default_speed_one() -> f32 {
+    1.0
+}
+fn default_repeat_one() -> u32 {
+    1
+}
+
+impl MouseScriptItem {
+    pub fn is_enabled(&self) -> bool {
+        value_to_bool(&self.enabled, true)
+    }
+    pub fn set_enabled(&mut self, on: bool) {
+        self.enabled = Value::from(if on { 1 } else { 0 });
+    }
+    pub fn is_forced(&self) -> bool {
+        value_to_bool(&self.forced_all_profiles, false)
+            || self
+                .extra
+                .get("allProfiles")
+                .map(|v| value_to_bool(v, false))
+                .unwrap_or(false)
+    }
+    pub fn set_forced(&mut self, on: bool) {
+        self.forced_all_profiles = Value::from(if on { 1 } else { 0 });
+        self.extra.remove("allProfiles");
+    }
+    pub fn is_infinite(&self) -> bool {
+        value_to_bool(&self.infinite, false)
+    }
+    pub fn is_clicks_only(&self) -> bool {
+        value_to_bool(&self.clicks_only, false)
+    }
+    pub fn is_humanize(&self) -> bool {
+        value_to_bool(&self.humanize, false)
+    }
+    pub fn is_emergency_stop(&self) -> bool {
+        value_to_bool(&self.emergency_stop, true)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoClickerConfig {
@@ -598,12 +824,40 @@ pub struct AutoClickerConfig {
     pub button: String,
     #[serde(default = "default_ac_click_type")]
     pub click_type: String,
-    #[serde(default = "default_ac_cps")]
+    #[serde(default = "default_ac_cps", deserialize_with = "de_u8_cps")]
     pub cps: u8,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_u32_zero")]
     pub limit: u32,
     #[serde(default = "default_ac_mode")]
     pub mode: String,
+    #[serde(default)]
+    pub items: Vec<MouseScriptItem>,
+    #[serde(default)]
+    pub recorded_path: Vec<MouseRecordedEvent>,
+    #[serde(default = "default_record_technique")]
+    pub record_technique: String,
+    #[serde(default = "default_polling_rate", deserialize_with = "de_u32_polling")]
+    pub polling_rate: u32,
+    #[serde(default = "default_speed_one", deserialize_with = "de_f32_speed")]
+    pub playback_speed: f32,
+    #[serde(default = "default_mouse_origin")]
+    pub origin_mode: String,
+    #[serde(default = "default_repeat_one", deserialize_with = "de_u32_one")]
+    pub playback_repeat_count: u32,
+    #[serde(default = "default_zero_val")]
+    pub playback_infinite: Value,
+    #[serde(default = "default_zero_val")]
+    pub clicks_only: Value,
+    #[serde(default = "default_zero_val")]
+    pub humanize: Value,
+    #[serde(default = "default_enabled_val")]
+    pub emergency_stop: Value,
+    #[serde(default, deserialize_with = "de_u32_zero")]
+    pub countdown: u32,
+    #[serde(default, deserialize_with = "de_u32_zero")]
+    pub record_countdown: u32,
+    #[serde(default = "default_zero_val")]
+    pub record_keys: Value,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -618,6 +872,20 @@ impl Default for AutoClickerConfig {
             cps: default_ac_cps(),
             limit: 0,
             mode: default_ac_mode(),
+            items: Vec::new(),
+            recorded_path: Vec::new(),
+            record_technique: default_record_technique(),
+            polling_rate: default_polling_rate(),
+            playback_speed: 1.0,
+            origin_mode: default_mouse_origin(),
+            playback_repeat_count: 1,
+            playback_infinite: default_zero_val(),
+            clicks_only: default_zero_val(),
+            humanize: default_zero_val(),
+            emergency_stop: default_enabled_val(),
+            countdown: 0,
+            record_countdown: 0,
+            record_keys: default_zero_val(),
             extra: Map::new(),
         }
     }
@@ -630,6 +898,24 @@ impl AutoClickerConfig {
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = Value::from(if on { 1 } else { 0 });
     }
+    pub fn is_recorder_mode(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("recorder")
+    }
+    pub fn is_infinite(&self) -> bool {
+        value_to_bool(&self.playback_infinite, false)
+    }
+    pub fn is_clicks_only(&self) -> bool {
+        value_to_bool(&self.clicks_only, false)
+    }
+    pub fn is_humanize(&self) -> bool {
+        value_to_bool(&self.humanize, false)
+    }
+    pub fn is_emergency_stop(&self) -> bool {
+        value_to_bool(&self.emergency_stop, true)
+    }
+    pub fn is_record_keys(&self) -> bool {
+        value_to_bool(&self.record_keys, false)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -639,7 +925,7 @@ pub struct MacroStep {
     pub action: String,
     #[serde(default)]
     pub key: String,
-    #[serde(default = "default_macro_delay")]
+    #[serde(default = "default_macro_delay", deserialize_with = "de_u32_macro_delay")]
     pub delay: u32,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -667,7 +953,7 @@ pub struct MacroItem {
     pub trigger: String,
     #[serde(default = "default_playback_mode")]
     pub playback_mode: String,
-    #[serde(default = "default_repeat_interval")]
+    #[serde(default = "default_repeat_interval", deserialize_with = "de_u32_repeat_interval")]
     pub repeat_interval: u32,
     #[serde(default)]
     pub steps: Vec<MacroStep>,
@@ -755,7 +1041,7 @@ pub struct WindowManagerConfig {
     pub hide_window_hotkey: String,
     #[serde(default = "default_enabled_val")]
     pub transparency_wheel: Value,
-    #[serde(default = "default_wm_opacity")]
+    #[serde(default = "default_wm_opacity", deserialize_with = "de_u8_opacity")]
     pub opacity: u8,
     #[serde(default = "default_zero_val")]
     pub click_through_ghost: Value,
@@ -811,9 +1097,9 @@ pub struct WindowManagerConfig {
     pub sleep_hotkey: String,
     #[serde(default = "default_wm_sleep_mode")]
     pub sleep_mode: String,
-    #[serde(default = "default_enabled_val")]
-    pub sleep_mode_hibernate: Value,
     #[serde(default)]
+    pub sleep_mode_hibernate: Value,
+    #[serde(default, deserialize_with = "de_u32_zero")]
     pub sleep_timer: u32,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -887,8 +1173,13 @@ impl WindowManagerConfig {
         self.sleep_hotkey = default_wm_sleep_hk();
     }
     pub fn is_hibernate(&self) -> bool {
-        self.sleep_mode.eq_ignore_ascii_case("hibernate")
-            || value_to_bool(&self.sleep_mode_hibernate, true)
+        if self.sleep_mode.eq_ignore_ascii_case("sleep") {
+            return false;
+        }
+        if self.sleep_mode.eq_ignore_ascii_case("hibernate") {
+            return true;
+        }
+        value_to_bool(&self.sleep_mode_hibernate, true)
     }
     pub fn set_hibernate(&mut self, hib: bool) {
         self.sleep_mode = if hib { "hibernate" } else { "sleep" }.to_string();
@@ -903,6 +1194,7 @@ impl WindowManagerConfig {
             value_to_bool(&self.center_window_enabled, true),
             value_to_bool(&self.hide_window_enabled, true),
             value_to_bool(&self.transparency_wheel, true),
+            value_to_bool(&self.click_through_ghost, false),
             value_to_bool(&self.app_volume_wheel, true),
             value_to_bool(&self.app_volume_mute_enabled, true),
             value_to_bool(&self.master_audio_mute_enabled, true),
@@ -913,6 +1205,7 @@ impl WindowManagerConfig {
             value_to_bool(&self.screen_ocr_enabled, true),
             value_to_bool(&self.color_picker_enabled, true),
             value_to_bool(&self.virtual_desktops_enabled, true),
+            value_to_bool(&self.taskbar_scroll_enabled, true),
             value_to_bool(&self.sleep_enabled, true),
         ]
         .into_iter()
@@ -926,9 +1219,9 @@ impl WindowManagerConfig {
 pub struct MouseGesturesConfig {
     #[serde(default = "default_zero_val")]
     pub corners_enabled: Value,
-    #[serde(default = "default_mg_dwell")]
+    #[serde(default = "default_mg_dwell", deserialize_with = "de_u32_dwell")]
     pub dwell_duration: u32,
-    #[serde(default = "default_mg_corner_size")]
+    #[serde(default = "default_mg_corner_size", deserialize_with = "de_u8_corner_size")]
     pub corner_size: u8,
     #[serde(default = "default_mg_mon_mode")]
     pub monitor_mode: String,
@@ -944,9 +1237,9 @@ pub struct MouseGesturesConfig {
     pub gestures_enabled: Value,
     #[serde(default = "default_mg_trigger")]
     pub trigger_button: String,
-    #[serde(default = "default_mg_timeout")]
+    #[serde(default = "default_mg_timeout", deserialize_with = "de_u32_timeout")]
     pub gesture_timeout: u32,
-    #[serde(default = "default_mg_threshold")]
+    #[serde(default = "default_mg_threshold", deserialize_with = "de_u32_threshold")]
     pub stroke_threshold: u32,
     #[serde(default)]
     pub action_left: String,
@@ -1026,6 +1319,30 @@ impl MouseGesturesConfig {
                 .map(|v| value_to_bool(v, false))
                 .unwrap_or(false)
     }
+    pub fn set_wheel_enabled(&mut self, on: bool) {
+        self.wheel_gesture_enabled = Value::from(if on { 1 } else { 0 });
+        self.extra.remove("wheelGesturesEnabled");
+    }
+    pub fn effective_wheel_mode(&self) -> &str {
+        if !self.wheel_mode.trim().is_empty() {
+            return self.wheel_mode.trim();
+        }
+        self.extra
+            .get("wheelGestureMode")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("volume")
+    }
+    pub fn effective_monitor_mode(&self) -> &str {
+        if !self.monitor_mode.trim().is_empty() {
+            return self.monitor_mode.trim();
+        }
+        self.extra
+            .get("targetDisplays")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("all")
+    }
     pub fn is_rocker_enabled(&self) -> bool {
         value_to_bool(&self.rocker_enabled, false)
     }
@@ -1038,9 +1355,9 @@ pub struct RadialMenuConfig {
     pub enabled: Value,
     #[serde(default = "default_rm_trigger")]
     pub trigger_button: String,
-    #[serde(default = "default_rm_radius")]
+    #[serde(default = "default_rm_radius", deserialize_with = "de_u32_rm_radius")]
     pub wheel_radius: u32,
-    #[serde(default = "default_rm_slice_count")]
+    #[serde(default = "default_rm_slice_count", deserialize_with = "de_u8_slice_count")]
     pub slice_count: u8,
     #[serde(default)]
     pub center_action: String,
@@ -1077,13 +1394,13 @@ impl RadialMenuConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenScannerRegionBox {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i32_zero")]
     pub x1: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i32_zero")]
     pub y1: i32,
-    #[serde(default = "default_rb_x2")]
+    #[serde(default = "default_rb_x2", deserialize_with = "de_i32_x2")]
     pub x2: i32,
-    #[serde(default = "default_rb_y2")]
+    #[serde(default = "default_rb_y2", deserialize_with = "de_i32_y2")]
     pub y2: i32,
 }
 
@@ -1122,31 +1439,31 @@ pub struct ScreenScannerItem {
     pub region_box: ScreenScannerRegionBox,
     #[serde(default = "default_ss_pixel_color")]
     pub pixel_color: String,
-    #[serde(default = "default_ss_pixel_var")]
+    #[serde(default = "default_ss_pixel_var", deserialize_with = "de_u8_pixel_var")]
     pub pixel_variation: u8,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i32_zero")]
     pub point_x: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i32_zero")]
     pub point_y: i32,
     #[serde(default = "default_ss_point_color")]
     pub point_color: String,
     #[serde(default)]
     pub image_path: String,
-    #[serde(default = "default_ss_image_var")]
+    #[serde(default = "default_ss_image_var", deserialize_with = "de_u8_image_var")]
     pub image_variation: u8,
     #[serde(default = "default_ss_condition")]
     pub condition: String,
     #[serde(default = "default_ss_repeat")]
     pub repeat_rule: String,
-    #[serde(default = "default_ss_debounce")]
+    #[serde(default = "default_ss_debounce", deserialize_with = "de_u32_debounce")]
     pub debounce_ms: u32,
     #[serde(default = "default_ss_action_type")]
     pub action_type: String,
     #[serde(default = "default_ss_click_btn")]
     pub click_button: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i32_zero")]
     pub click_offset_x: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i32_zero")]
     pub click_offset_y: i32,
     #[serde(default)]
     pub key_to_send: String,
@@ -1154,6 +1471,10 @@ pub struct ScreenScannerItem {
     pub macro_id: String,
     #[serde(default)]
     pub app_launcher_id: String,
+    #[serde(default)]
+    pub mouse_script_id: String,
+    #[serde(default)]
+    pub image_trans: String,
     #[serde(default = "default_ss_sys_action")]
     pub system_action: String,
     #[serde(default)]
@@ -1186,8 +1507,10 @@ impl ScreenScannerItem {
 pub struct ScreenScannerSection {
     #[serde(default = "default_enabled_val")]
     pub enabled: Value,
-    #[serde(default = "default_ss_scan_rate")]
+    #[serde(default = "default_ss_scan_rate", deserialize_with = "de_u32_scan_rate")]
     pub scan_rate: u32,
+    #[serde(default)]
+    pub hotkey: String,
     #[serde(default)]
     pub items: Vec<ScreenScannerItem>,
     #[serde(flatten)]
@@ -1199,6 +1522,7 @@ impl Default for ScreenScannerSection {
         Self {
             enabled: default_enabled_val(),
             scan_rate: default_ss_scan_rate(),
+            hotkey: String::new(),
             items: Vec::new(),
             extra: Map::new(),
         }
@@ -1246,6 +1570,43 @@ pub struct ProfileSummary {
     pub target_exe: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowStateConfig {
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    pub width: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    pub height: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    pub x: Option<i32>,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    pub y: Option<i32>,
+    #[serde(default, deserialize_with = "de_f32_zero")]
+    pub width_percent: f32,
+    #[serde(default, deserialize_with = "de_f32_zero")]
+    pub height_percent: f32,
+    #[serde(default, deserialize_with = "de_opt_i32")]
+    pub monitor: Option<i32>,
+    #[serde(default = "default_zero_val")]
+    pub is_maximized: Value,
+    #[serde(default = "default_zero_val")]
+    pub user_customized: Value,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl WindowStateConfig {
+    pub fn maximized(&self) -> bool {
+        value_to_bool(&self.is_maximized, false)
+    }
+    pub fn set_maximized(&mut self, max: bool) {
+        self.is_maximized = Value::from(if max { 1 } else { 0 });
+    }
+    pub fn is_user_customized(&self) -> bool {
+        value_to_bool(&self.user_customized, false)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -1259,8 +1620,16 @@ pub struct AppConfig {
     pub profile_locked: Value,
     #[serde(default = "default_zero_val")]
     pub switch_on_hover_all: Value,
+    #[serde(default = "default_zero_val")]
+    pub block_system_keys: Value,
     #[serde(default)]
     pub hidden_modules: Vec<String>,
+    #[serde(default)]
+    pub forced_item_states: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub forced_features: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub window: WindowStateConfig,
     #[serde(default)]
     pub profiles: BTreeMap<String, Value>,
     #[serde(default)]
@@ -1312,7 +1681,11 @@ impl Default for AppConfig {
             enabled: Value::from(default_one()),
             profile_locked: Value::from(0),
             switch_on_hover_all: Value::from(0),
+            block_system_keys: Value::from(0),
             hidden_modules: Vec::new(),
+            forced_item_states: BTreeMap::new(),
+            forced_features: BTreeMap::new(),
+            window: WindowStateConfig::default(),
             profiles,
             theme: ThemeConfig::default(),
             text_expander: TextExpanderSection::default(),
@@ -1330,34 +1703,107 @@ impl Default for AppConfig {
     }
 }
 
+fn normalize_module_id(id: &str) -> &str {
+    if id == "windowManager" {
+        "systemTools"
+    } else {
+        id
+    }
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(".ahk_write_test");
+    if std::fs::write(&probe, b"ok").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+fn appdata_data_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("AutoHotKeyboard"))
+}
+
 impl AppConfig {
+    /// Resolves `(asset_root, config_path)`, falling back to `%APPDATA%\AutoHotKeyboard\config.json`
+    /// when running from `Program Files` or any read-only install directory.
     pub fn find_config_path() -> (Option<PathBuf>, PathBuf) {
         let mut roots = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                for anc in dir.ancestors().take(5) {
-                    roots.push(anc.to_path_buf());
-                }
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|p| p.to_path_buf()));
+        if let Some(dir) = &exe_dir {
+            for anc in dir.ancestors().take(5) {
+                roots.push(anc.to_path_buf());
             }
         }
         if let Ok(cwd) = std::env::current_dir() {
             for anc in cwd.ancestors().take(5) {
-                if !roots.contains(&anc.to_path_buf()) {
-                    roots.push(anc.to_path_buf());
+                let pb = anc.to_path_buf();
+                if !roots.contains(&pb) {
+                    roots.push(pb);
                 }
+            }
+        }
+
+        // Check installed/read-only exe directory first (matches legacy ResolveDataPaths).
+        let in_program_files = exe_dir
+            .as_ref()
+            .map(|d| d.to_string_lossy().to_ascii_lowercase().contains("program files"))
+            .unwrap_or(false);
+        let exe_writable = exe_dir.as_ref().map(|d| is_dir_writable(d)).unwrap_or(false);
+        if in_program_files || (exe_dir.is_some() && !exe_writable) {
+            if let Some(ad) = appdata_data_dir() {
+                let _ = std::fs::create_dir_all(&ad);
+                let cfg_path = ad.join("config.json");
+                if !cfg_path.exists() {
+                    for r in &roots {
+                        let seed = r.join("config.json");
+                        if seed.exists() {
+                            let _ = std::fs::copy(&seed, &cfg_path);
+                            break;
+                        }
+                        let ex = r.join("config.example.json");
+                        if ex.exists() {
+                            let _ = std::fs::copy(&ex, &cfg_path);
+                            break;
+                        }
+                    }
+                }
+                let asset_root = exe_dir.or_else(|| roots.into_iter().next());
+                return (asset_root, cfg_path);
             }
         }
 
         for r in &roots {
             let p = r.join("config.json");
             if p.exists() {
-                return (Some(r.clone()), p);
+                if is_dir_writable(r) {
+                    return (Some(r.clone()), p);
+                }
+                if let Some(ad) = appdata_data_dir() {
+                    let _ = std::fs::create_dir_all(&ad);
+                    let target = ad.join("config.json");
+                    if !target.exists() {
+                        let _ = std::fs::copy(&p, &target);
+                    }
+                    return (Some(r.clone()), target);
+                }
             }
         }
         for r in &roots {
             let ex = r.join("config.example.json");
             if ex.exists() {
-                let target = r.join("config.json");
+                let target_dir = if is_dir_writable(r) {
+                    r.clone()
+                } else if let Some(ad) = appdata_data_dir() {
+                    let _ = std::fs::create_dir_all(&ad);
+                    ad
+                } else {
+                    r.clone()
+                };
+                let target = target_dir.join("config.json");
                 let _ = std::fs::copy(&ex, &target);
                 if target.exists() {
                     return (Some(r.clone()), target);
@@ -1369,11 +1815,42 @@ impl AppConfig {
         (root, PathBuf::from("config.json"))
     }
 
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
-        let mut cfg: Self = serde_json::from_str(&raw)
-            .map_err(|e| format!("Failed to parse '{}': {e}", path.display()))?;
+    pub fn debug_log_path(config_path: &Path) -> PathBuf {
+        config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("debug.log"))
+            .unwrap_or_else(|| PathBuf::from("debug.log"))
+    }
+
+    pub fn load_from_str(raw: &str) -> Result<Self, String> {
+        let mut val: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("Failed to parse config JSON: {e}"))?;
+        if let Some(obj) = val.as_object_mut() {
+            // Migrate legacy top-level "shortcuts" -> "textExpander"
+            if obj.contains_key("shortcuts") && !obj.contains_key("textExpander") {
+                if let Some(sc) = obj.remove("shortcuts") {
+                    obj.insert("textExpander".to_string(), sc);
+                }
+            }
+            // Migrate legacy Array-shaped "profiles" -> Object keyed by profile name
+            if let Some(Value::Array(arr)) = obj.get("profiles").cloned() {
+                let mut map = Map::new();
+                for (i, item) in arr.into_iter().enumerate() {
+                    let name = item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("Profile {}", i + 1));
+                    map.insert(name, item);
+                }
+                obj.insert("profiles".to_string(), Value::Object(map));
+            }
+        }
+
+        let mut cfg: Self = serde_json::from_value(val)
+            .map_err(|e| format!("Failed to deserialize config: {e}"))?;
         if !cfg.profiles.contains_key(&cfg.active_profile) {
             if cfg.profiles.contains_key("Default") {
                 cfg.active_profile = "Default".to_string();
@@ -1381,14 +1858,54 @@ impl AppConfig {
                 cfg.active_profile = first;
             }
         }
+        // Normalize hidden module IDs and active tab ("windowManager" -> "systemTools")
+        for m in &mut cfg.hidden_modules {
+            if m == "windowManager" {
+                *m = "systemTools".to_string();
+            }
+        }
+        cfg.active_tab = normalize_module_id(&cfg.active_tab).to_string();
+        const VALID_TABS: &[&str] = &[
+            "textExpander",
+            "keyRemapper",
+            "systemTools",
+            "mouseGestures",
+            "radialMenu",
+            "appLauncher",
+            "folderCreator",
+            "autoClicker",
+            "macroRecorder",
+            "screenScanner",
+        ];
+        if !VALID_TABS.contains(&cfg.active_tab.as_str()) || cfg.is_module_hidden(&cfg.active_tab) {
+            cfg.active_tab = VALID_TABS
+                .iter()
+                .find(|m| !cfg.is_module_hidden(m))
+                .copied()
+                .unwrap_or("textExpander")
+                .to_string();
+        }
         cfg.sync_active_profile_from_map();
+        cfg.migrate_forced_item_states();
+        cfg.propagate_forced_features();
         Ok(cfg)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+        Self::load_from_str(&raw).map_err(|e| format!("'{}': {e}", path.display()))
     }
 
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
         self.save_active_profile_to_map();
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize config: {e}"))?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
         std::fs::write(path, json)
             .map_err(|e| format!("Failed to write '{}': {e}", path.display()))
     }
@@ -1417,8 +1934,32 @@ impl AppConfig {
         self.switch_on_hover_all = Value::from(if on { 1 } else { 0 });
     }
 
+    pub fn is_block_system_keys(&self) -> bool {
+        if let Some(p) = self.profiles.get(&self.active_profile) {
+            if let Some(v) = p.get("blockSystemKeys") {
+                return value_to_bool(v, false);
+            }
+        }
+        value_to_bool(&self.block_system_keys, false)
+    }
+
+    pub fn set_block_system_keys(&mut self, on: bool) {
+        let v = Value::from(if on { 1 } else { 0 });
+        self.block_system_keys = v.clone();
+        if let Some(p) = self
+            .profiles
+            .get_mut(&self.active_profile)
+            .and_then(|x| x.as_object_mut())
+        {
+            p.insert("blockSystemKeys".to_string(), v);
+        }
+    }
+
     pub fn is_module_hidden(&self, id: &str) -> bool {
-        self.hidden_modules.iter().any(|m| m == id)
+        let norm = normalize_module_id(id);
+        self.hidden_modules
+            .iter()
+            .any(|m| normalize_module_id(m) == norm)
     }
 
     pub fn show_all_modules(&mut self) {
@@ -1426,12 +1967,13 @@ impl AppConfig {
     }
 
     pub fn set_module_hidden(&mut self, id: &str, hidden: bool) {
+        let norm = normalize_module_id(id).to_string();
         if hidden {
-            if !self.is_module_hidden(id) {
-                self.hidden_modules.push(id.to_string());
+            if !self.is_module_hidden(&norm) {
+                self.hidden_modules.push(norm.clone());
             }
-            self.disable_module(id);
-            if self.active_tab == id {
+            self.disable_module(&norm);
+            if normalize_module_id(&self.active_tab) == norm {
                 const ORDER: &[&str] = &[
                     "textExpander",
                     "keyRemapper",
@@ -1449,20 +1991,21 @@ impl AppConfig {
                 }
             }
         } else {
-            self.hidden_modules.retain(|m| m != id);
+            self.hidden_modules
+                .retain(|m| normalize_module_id(m) != norm);
         }
     }
 
     fn disable_module(&mut self, id: &str) {
         let zero = Value::from(0);
-        match id {
+        match normalize_module_id(id) {
             "textExpander" => self.text_expander.enabled = zero,
             "keyRemapper" => self.key_remapper.enabled = zero,
             "systemTools" => self.window_manager.enabled = zero,
             "mouseGestures" => {
                 self.mouse_gestures.corners_enabled = Value::from(0);
                 self.mouse_gestures.gestures_enabled = Value::from(0);
-                self.mouse_gestures.wheel_gesture_enabled = Value::from(0);
+                self.mouse_gestures.set_wheel_enabled(false);
                 self.mouse_gestures.rocker_enabled = Value::from(0);
             }
             "radialMenu" => self.radial_menu.enabled = zero,
@@ -1479,54 +2022,326 @@ impl AppConfig {
         let Some(prof) = self.profiles.get(&self.active_profile) else {
             return;
         };
-        if let Some(v) = prof.get("textExpander") {
-            if let Ok(sec) = serde_json::from_value::<TextExpanderSection>(v.clone()) {
-                self.text_expander = sec;
+        self.text_expander = prof
+            .get("textExpander")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        self.key_remapper = prof
+            .get("keyRemapper")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        self.app_launcher = prof
+            .get("appLauncher")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        self.folder_creator = prof
+            .get("folderCreator")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        self.auto_clicker = prof
+            .get("autoClicker")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        self.macro_recorder = prof
+            .get("macroRecorder")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        self.window_manager = prof
+            .get("windowManager")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        self.mouse_gestures = prof
+            .get("mouseGestures")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        self.radial_menu = prof
+            .get("radialMenu")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        self.screen_scanner = prof
+            .get("screenScanner")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        self.propagate_forced_features();
+    }
+
+    fn migrate_forced_item_states(&mut self) {
+        if self.forced_item_states.is_empty() {
+            return;
+        }
+        for it in &mut self.text_expander.items {
+            if let Some(st) = self.forced_item_states.get(&it.id) {
+                it.set_forced(true);
+                it.set_enabled(value_to_bool(st, true));
             }
         }
-        if let Some(v) = prof.get("keyRemapper") {
-            if let Ok(sec) = serde_json::from_value::<KeyRemapperSection>(v.clone()) {
-                self.key_remapper = sec;
+        for it in &mut self.key_remapper.items {
+            if let Some(st) = self.forced_item_states.get(&it.id) {
+                it.set_forced(true);
+                it.set_enabled(value_to_bool(st, true));
             }
         }
-        if let Some(v) = prof.get("appLauncher") {
-            if let Ok(sec) = serde_json::from_value::<AppLauncherSection>(v.clone()) {
-                self.app_launcher = sec;
+        for it in &mut self.app_launcher.items {
+            if let Some(st) = self.forced_item_states.get(&it.id) {
+                it.set_forced(true);
+                it.set_enabled(value_to_bool(st, true));
             }
         }
-        if let Some(v) = prof.get("folderCreator") {
-            if let Ok(sec) = serde_json::from_value::<FolderCreatorSection>(v.clone()) {
-                self.folder_creator = sec;
+        for it in &mut self.folder_creator.items {
+            if let Some(st) = self.forced_item_states.get(&it.id) {
+                it.set_forced(true);
+                it.set_enabled(value_to_bool(st, true));
             }
         }
-        if let Some(v) = prof.get("autoClicker") {
-            if let Ok(sec) = serde_json::from_value::<AutoClickerConfig>(v.clone()) {
-                self.auto_clicker = sec;
+        for it in &mut self.macro_recorder.items {
+            if let Some(st) = self.forced_item_states.get(&it.id) {
+                it.set_forced(true);
+                it.set_enabled(value_to_bool(st, true));
             }
         }
-        if let Some(v) = prof.get("macroRecorder") {
-            if let Ok(sec) = serde_json::from_value::<MacroRecorderSection>(v.clone()) {
-                self.macro_recorder = sec;
+        for it in &mut self.auto_clicker.items {
+            if let Some(st) = self.forced_item_states.get(&it.id) {
+                it.set_forced(true);
+                it.set_enabled(value_to_bool(st, true));
             }
         }
-        if let Some(v) = prof.get("windowManager") {
-            if let Ok(sec) = serde_json::from_value::<WindowManagerConfig>(v.clone()) {
-                self.window_manager = sec;
+    }
+
+    pub fn set_item_forced(&mut self, mod_key: &str, item_id: &str, forced: bool) {
+        if item_id.is_empty() {
+            return;
+        }
+        if forced {
+            let cur_en = self.find_item_enabled(mod_key, item_id).unwrap_or(true);
+            self.forced_item_states
+                .insert(item_id.to_string(), Value::from(if cur_en { 1 } else { 0 }));
+        } else {
+            self.forced_item_states.remove(item_id);
+        }
+        // Keep in-memory active profile item in sync BEFORE save_active_profile_to_map()/propagate_forced_items()
+        self.set_active_item_forced(mod_key, item_id, forced);
+        let active = self.active_profile.clone();
+        for (p_key, p_val) in &mut self.profiles {
+            let Some(arr) = p_val
+                .as_object_mut()
+                .and_then(|o| o.get_mut(mod_key))
+                .and_then(|s| s.as_object_mut())
+                .and_then(|s| s.get_mut("items"))
+                .and_then(|v| v.as_array_mut())
+            else {
+                continue;
+            };
+            if let Some(item_obj) = arr
+                .iter_mut()
+                .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(item_id))
+                .and_then(|v| v.as_object_mut())
+            {
+                item_obj.insert(
+                    "forcedAllProfiles".to_string(),
+                    Value::from(if forced { 1 } else { 0 }),
+                );
+                item_obj.remove("allProfiles");
+                if !forced && p_key != &active {
+                    item_obj.insert("enabled".to_string(), Value::from(0));
+                }
             }
         }
-        if let Some(v) = prof.get("mouseGestures") {
-            if let Ok(sec) = serde_json::from_value::<MouseGesturesConfig>(v.clone()) {
-                self.mouse_gestures = sec;
+        self.save_active_profile_to_map();
+    }
+
+    fn set_active_item_forced(&mut self, mod_key: &str, item_id: &str, forced: bool) {
+        match mod_key {
+            "textExpander" => {
+                if let Some(i) = self.text_expander.items.iter_mut().find(|i| i.id == item_id) {
+                    i.set_forced(forced);
+                }
+            }
+            "keyRemapper" => {
+                if let Some(i) = self.key_remapper.items.iter_mut().find(|i| i.id == item_id) {
+                    i.set_forced(forced);
+                }
+            }
+            "appLauncher" => {
+                if let Some(i) = self.app_launcher.items.iter_mut().find(|i| i.id == item_id) {
+                    i.set_forced(forced);
+                }
+            }
+            "folderCreator" => {
+                if let Some(i) = self.folder_creator.items.iter_mut().find(|i| i.id == item_id) {
+                    i.set_forced(forced);
+                }
+            }
+            "macroRecorder" => {
+                if let Some(i) = self.macro_recorder.items.iter_mut().find(|i| i.id == item_id) {
+                    i.set_forced(forced);
+                }
+            }
+            "autoClicker" => {
+                if let Some(i) = self.auto_clicker.items.iter_mut().find(|i| i.id == item_id) {
+                    i.set_forced(forced);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn find_item_enabled(&self, mod_key: &str, item_id: &str) -> Option<bool> {
+        match mod_key {
+            "textExpander" => self.text_expander.items.iter().find(|i| i.id == item_id).map(|i| i.is_enabled()),
+            "keyRemapper" => self.key_remapper.items.iter().find(|i| i.id == item_id).map(|i| i.is_enabled()),
+            "appLauncher" => self.app_launcher.items.iter().find(|i| i.id == item_id).map(|i| i.is_enabled()),
+            "folderCreator" => self.folder_creator.items.iter().find(|i| i.id == item_id).map(|i| i.is_enabled()),
+            "macroRecorder" => self.macro_recorder.items.iter().find(|i| i.id == item_id).map(|i| i.is_enabled()),
+            "autoClicker" => self.auto_clicker.items.iter().find(|i| i.id == item_id).map(|i| i.is_enabled()),
+            _ => None,
+        }
+    }
+
+    pub fn is_feature_forced(&self, feature_key: &str) -> bool {
+        self.forced_features.contains_key(feature_key)
+    }
+
+    pub fn set_feature_forced(&mut self, feature_key: &str, forced: bool, current_on: bool) {
+        if forced {
+            self.forced_features
+                .insert(feature_key.to_string(), Value::from(if current_on { 1 } else { 0 }));
+        } else {
+            self.forced_features.remove(feature_key);
+        }
+        self.propagate_forced_features();
+    }
+
+    pub fn propagate_forced_features(&mut self) {
+        let keys: Vec<(String, bool)> = self
+            .forced_features
+            .iter()
+            .map(|(k, v)| (k.clone(), value_to_bool(v, true)))
+            .collect();
+        for (k, on) in keys {
+            let v = Value::from(if on { 1 } else { 0 });
+            match k.as_str() {
+                "radialMenu.enabled" => self.radial_menu.enabled = v.clone(),
+                "mouseGestures.cornersEnabled" => self.mouse_gestures.corners_enabled = v.clone(),
+                "mouseGestures.gesturesEnabled" => self.mouse_gestures.gestures_enabled = v.clone(),
+                "mouseGestures.wheelGestureEnabled" | "mouseGestures.wheelGesturesEnabled" => {
+                    self.mouse_gestures.set_wheel_enabled(on)
+                }
+                "mouseGestures.rockerEnabled" => self.mouse_gestures.rocker_enabled = v.clone(),
+                "windowManager.alwaysOnTopEnabled" => self.window_manager.always_on_top_enabled = v.clone(),
+                "windowManager.centerWindowEnabled" => self.window_manager.center_window_enabled = v.clone(),
+                "windowManager.hideWindowEnabled" => self.window_manager.hide_window_enabled = v.clone(),
+                "windowManager.transparencyWheel" => self.window_manager.transparency_wheel = v.clone(),
+                "windowManager.clickThroughGhost" => self.window_manager.click_through_ghost = v.clone(),
+                "windowManager.appVolumeWheel" => self.window_manager.app_volume_wheel = v.clone(),
+                "windowManager.appVolumeMuteEnabled" => self.window_manager.app_volume_mute_enabled = v.clone(),
+                "windowManager.masterAudioMuteEnabled" => self.window_manager.master_audio_mute_enabled = v.clone(),
+                "windowManager.windowShadeEnabled" => self.window_manager.window_shade_enabled = v.clone(),
+                "windowManager.borderlessEnabled" => self.window_manager.borderless_enabled = v.clone(),
+                "windowManager.textTransformEnabled" => self.window_manager.text_transform_enabled = v.clone(),
+                "windowManager.textTransformCleanEnabled" => self.window_manager.text_transform_clean_enabled = v.clone(),
+                "windowManager.screenOcrEnabled" => self.window_manager.screen_ocr_enabled = v.clone(),
+                "windowManager.colorPickerEnabled" => self.window_manager.color_picker_enabled = v.clone(),
+                "windowManager.virtualDesktopsEnabled" => self.window_manager.virtual_desktops_enabled = v.clone(),
+                "windowManager.taskbarScrollEnabled" => self.window_manager.taskbar_scroll_enabled = v.clone(),
+                "windowManager.sleepEnabled" => self.window_manager.sleep_enabled = v.clone(),
+                _ => {}
             }
         }
-        if let Some(v) = prof.get("radialMenu") {
-            if let Ok(sec) = serde_json::from_value::<RadialMenuConfig>(v.clone()) {
-                self.radial_menu = sec;
+    }
+
+    pub fn add_item_across_profiles<T: Serialize>(&mut self, mod_key: &str, item: &T, id: &str) {
+        let Ok(mut val) = serde_json::to_value(item) else {
+            return;
+        };
+        let forced = val
+            .get("forcedAllProfiles")
+            .map(|v| value_to_bool(v, false))
+            .unwrap_or(false);
+        let active = self.active_profile.clone();
+        for (p_key, p_val) in &mut self.profiles {
+            if p_key == &active {
+                continue;
+            }
+            let Some(obj) = p_val.as_object_mut() else {
+                continue;
+            };
+            let sec = obj
+                .entry(mod_key.to_string())
+                .or_insert_with(|| serde_json::json!({ "enabled": 1, "items": [] }));
+            let Some(arr) = sec
+                .as_object_mut()
+                .and_then(|s| {
+                    s.entry("items".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                        .as_array_mut()
+                })
+            else {
+                continue;
+            };
+            if arr
+                .iter()
+                .any(|v| v.get("id").and_then(|x| x.as_str()) == Some(id))
+            {
+                continue;
+            }
+            if !forced {
+                if let Some(o) = val.as_object_mut() {
+                    o.insert("enabled".to_string(), Value::from(0));
+                }
+            }
+            arr.push(val.clone());
+        }
+    }
+
+    pub fn update_item_across_profiles<T: Serialize>(&mut self, mod_key: &str, item: &T, id: &str) {
+        let Ok(new_val) = serde_json::to_value(item) else {
+            return;
+        };
+        let active = self.active_profile.clone();
+        for (p_key, p_val) in &mut self.profiles {
+            if p_key == &active {
+                continue;
+            }
+            let Some(arr) = p_val
+                .as_object_mut()
+                .and_then(|o| o.get_mut(mod_key))
+                .and_then(|s| s.as_object_mut())
+                .and_then(|s| s.get_mut("items"))
+                .and_then(|v| v.as_array_mut())
+            else {
+                continue;
+            };
+            if let Some(pos) = arr
+                .iter()
+                .position(|v| v.get("id").and_then(|x| x.as_str()) == Some(id))
+            {
+                let old_enabled = arr[pos].get("enabled").cloned();
+                let mut merged = new_val.clone();
+                let forced = merged
+                    .get("forcedAllProfiles")
+                    .map(|v| value_to_bool(v, false))
+                    .unwrap_or(false);
+                if !forced {
+                    if let (Some(mo), Some(oe)) = (merged.as_object_mut(), old_enabled) {
+                        mo.insert("enabled".to_string(), oe);
+                    }
+                }
+                arr[pos] = merged;
             }
         }
-        if let Some(v) = prof.get("screenScanner") {
-            if let Ok(sec) = serde_json::from_value::<ScreenScannerSection>(v.clone()) {
-                self.screen_scanner = sec;
+    }
+
+    pub fn delete_item_across_profiles(&mut self, mod_key: &str, id: &str) {
+        self.forced_item_states.remove(id);
+        for p_val in self.profiles.values_mut() {
+            if let Some(arr) = p_val
+                .as_object_mut()
+                .and_then(|o| o.get_mut(mod_key))
+                .and_then(|s| s.as_object_mut())
+                .and_then(|s| s.get_mut("items"))
+                .and_then(|v| v.as_array_mut())
+            {
+                arr.retain(|v| v.get("id").and_then(|x| x.as_str()) != Some(id));
             }
         }
     }
@@ -1570,8 +2385,46 @@ impl AppConfig {
         self.propagate_forced_items();
     }
 
-    /// Propagates any item marked `forcedAllProfiles` from the active profile across all profiles.
+    /// Propagates any item marked `forcedAllProfiles` from the active profile across all profiles
+    /// and keeps `forced_item_states` in sync.
     fn propagate_forced_items(&mut self) {
+        for it in &self.text_expander.items {
+            if it.is_forced() && !it.id.is_empty() {
+                self.forced_item_states
+                    .insert(it.id.clone(), Value::from(if it.is_enabled() { 1 } else { 0 }));
+            }
+        }
+        for it in &self.key_remapper.items {
+            if it.is_forced() && !it.id.is_empty() {
+                self.forced_item_states
+                    .insert(it.id.clone(), Value::from(if it.is_enabled() { 1 } else { 0 }));
+            }
+        }
+        for it in &self.app_launcher.items {
+            if it.is_forced() && !it.id.is_empty() {
+                self.forced_item_states
+                    .insert(it.id.clone(), Value::from(if it.is_enabled() { 1 } else { 0 }));
+            }
+        }
+        for it in &self.folder_creator.items {
+            if it.is_forced() && !it.id.is_empty() {
+                self.forced_item_states
+                    .insert(it.id.clone(), Value::from(if it.is_enabled() { 1 } else { 0 }));
+            }
+        }
+        for it in &self.macro_recorder.items {
+            if it.is_forced() && !it.id.is_empty() {
+                self.forced_item_states
+                    .insert(it.id.clone(), Value::from(if it.is_enabled() { 1 } else { 0 }));
+            }
+        }
+        for it in &self.auto_clicker.items {
+            if it.is_forced() && !it.id.is_empty() {
+                self.forced_item_states
+                    .insert(it.id.clone(), Value::from(if it.is_enabled() { 1 } else { 0 }));
+            }
+        }
+
         let forced_te: Vec<TextExpanderItem> = self
             .text_expander
             .items
@@ -1607,6 +2460,13 @@ impl AppConfig {
             .filter(|i| i.is_forced() && !i.id.is_empty())
             .cloned()
             .collect();
+        let forced_ms: Vec<MouseScriptItem> = self
+            .auto_clicker
+            .items
+            .iter()
+            .filter(|i| i.is_forced() && !i.id.is_empty())
+            .cloned()
+            .collect();
 
         let active = self.active_profile.clone();
         for (p_key, p_val) in &mut self.profiles {
@@ -1621,7 +2481,52 @@ impl AppConfig {
             sync_forced_vec_in_profile(obj, "appLauncher", &forced_al, |i| &i.id);
             sync_forced_vec_in_profile(obj, "folderCreator", &forced_fc, |i| &i.id);
             sync_forced_vec_in_profile(obj, "macroRecorder", &forced_mr, |i| &i.id);
+            sync_forced_vec_in_profile(obj, "autoClicker", &forced_ms, |i| &i.id);
         }
+    }
+
+    pub fn copy_active_scripts_snapshot(&mut self, source_key: &str) -> Option<Value> {
+        self.save_active_profile_to_map();
+        let p = self.profiles.get(source_key)?.as_object()?;
+        let mut snap = Map::new();
+        for k in [
+            "textExpander",
+            "keyRemapper",
+            "appLauncher",
+            "folderCreator",
+            "autoClicker",
+            "macroRecorder",
+            "windowManager",
+            "mouseGestures",
+            "radialMenu",
+            "screenScanner",
+        ] {
+            if let Some(v) = p.get(k) {
+                snap.insert(k.to_string(), v.clone());
+            }
+        }
+        Some(Value::Object(snap))
+    }
+
+    pub fn paste_active_scripts_snapshot(&mut self, target_key: &str, snapshot: &Value) -> bool {
+        let Some(src_obj) = snapshot.as_object() else {
+            return false;
+        };
+        self.save_active_profile_to_map();
+        let Some(dst_obj) = self
+            .profiles
+            .get_mut(target_key)
+            .and_then(|v| v.as_object_mut())
+        else {
+            return false;
+        };
+        for (k, v) in src_obj {
+            dst_obj.insert(k.clone(), v.clone());
+        }
+        if self.active_profile == target_key {
+            self.sync_active_profile_from_map();
+        }
+        true
     }
 
     pub fn switch_profile(&mut self, target: &str) -> bool {
@@ -1686,35 +2591,53 @@ impl AppConfig {
         }
     }
 
-    pub fn update_profile_settings(&mut self, key: &str, settings: &ProfileSettings) {
-        if let Some(p) = self.profiles.get_mut(key) {
-            if let Some(obj) = p.as_object_mut() {
-                if !settings.name.trim().is_empty() {
-                    obj.insert("name".to_string(), Value::from(settings.name.trim()));
-                }
-                obj.insert(
-                    "targetExe".to_string(),
-                    Value::from(settings.target_exe.trim()),
-                );
-                obj.insert(
-                    "switchTriggerEnabled".to_string(),
-                    Value::from(if settings.switch_trigger_enabled { 1 } else { 0 }),
-                );
-                obj.insert(
-                    "switchOnFocus".to_string(),
-                    Value::from(if settings.switch_on_focus { 1 } else { 0 }),
-                );
-                obj.insert(
-                    "switchOnHover".to_string(),
-                    Value::from(if settings.switch_on_hover { 1 } else { 0 }),
-                );
-                obj.insert(
-                    "showOsdIcon".to_string(),
-                    Value::from(if settings.show_osd_icon { 1 } else { 0 }),
-                );
-                obj.insert("osdMode".to_string(), Value::from(settings.osd_mode.as_str()));
+    pub fn update_profile_settings(&mut self, key: &str, settings: &ProfileSettings) -> String {
+        let is_default = key.eq_ignore_ascii_case("Default");
+        let requested_name = settings.name.trim();
+        let target_key = if !is_default
+            && !requested_name.is_empty()
+            && requested_name != key
+            && !self.profiles.contains_key(requested_name)
+        {
+            requested_name.to_string()
+        } else {
+            key.to_string()
+        };
+
+        let Some(mut p) = self.profiles.remove(key) else {
+            return key.to_string();
+        };
+        if let Some(obj) = p.as_object_mut() {
+            if !is_default && !requested_name.is_empty() {
+                obj.insert("name".to_string(), Value::from(target_key.as_str()));
             }
+            obj.insert(
+                "targetExe".to_string(),
+                Value::from(settings.target_exe.trim()),
+            );
+            obj.insert(
+                "switchTriggerEnabled".to_string(),
+                Value::from(if settings.switch_trigger_enabled { 1 } else { 0 }),
+            );
+            obj.insert(
+                "switchOnFocus".to_string(),
+                Value::from(if settings.switch_on_focus { 1 } else { 0 }),
+            );
+            obj.insert(
+                "switchOnHover".to_string(),
+                Value::from(if settings.switch_on_hover { 1 } else { 0 }),
+            );
+            obj.insert(
+                "showOsdIcon".to_string(),
+                Value::from(if settings.show_osd_icon { 1 } else { 0 }),
+            );
+            obj.insert("osdMode".to_string(), Value::from(settings.osd_mode.as_str()));
         }
+        self.profiles.insert(target_key.clone(), p);
+        if self.active_profile == key {
+            self.active_profile = target_key.clone();
+        }
+        target_key
     }
 
     pub fn create_profile(
@@ -1938,7 +2861,9 @@ impl AppConfig {
         let ac = usize::from(self.auto_clicker.is_enabled());
         let wm = self.window_manager.active_feature_count();
         let mg = usize::from(self.mouse_gestures.are_corners_enabled())
-            + usize::from(self.mouse_gestures.are_gestures_enabled());
+            + usize::from(self.mouse_gestures.are_gestures_enabled())
+            + usize::from(self.mouse_gestures.is_wheel_enabled())
+            + usize::from(self.mouse_gestures.is_rocker_enabled());
         let rm = usize::from(self.radial_menu.is_enabled());
         let ss = if self.screen_scanner.is_enabled() {
             self.screen_scanner
@@ -2108,5 +3033,133 @@ mod tests {
 
         cfg.show_all_modules();
         assert!(cfg.hidden_modules.is_empty());
+    }
+
+    #[test]
+    fn window_manager_is_hibernate_edge_cases() {
+        let wm_sleep: WindowManagerConfig =
+            serde_json::from_str(r#"{"sleepMode":"sleep"}"#).unwrap();
+        assert!(!wm_sleep.is_hibernate());
+
+        let wm_zero: WindowManagerConfig =
+            serde_json::from_str(r#"{"sleepModeHibernate":0}"#).unwrap();
+        assert!(!wm_zero.is_hibernate());
+
+        let wm_hib: WindowManagerConfig =
+            serde_json::from_str(r#"{"sleepModeHibernate":1}"#).unwrap();
+        assert!(wm_hib.is_hibernate());
+
+        let wm_hib_str: WindowManagerConfig =
+            serde_json::from_str(r#"{"sleepMode":"hibernate"}"#).unwrap();
+        assert!(wm_hib_str.is_hibernate());
+    }
+
+    #[test]
+    fn mouse_gestures_set_wheel_enabled_clears_legacy_alias() {
+        let mut mg: MouseGesturesConfig = serde_json::from_str(
+            r#"{"wheelGesturesEnabled":1,"wheelGestureMode":"tabs"}"#,
+        )
+        .unwrap();
+        assert!(mg.is_wheel_enabled());
+        mg.set_wheel_enabled(false);
+        assert!(!mg.is_wheel_enabled());
+        assert!(!mg.extra.contains_key("wheelGesturesEnabled"));
+    }
+
+    #[test]
+    fn tolerant_numeric_strings_and_legacy_active_tab_migration() {
+        let raw = r#"{
+            "activeTab": "windowManager",
+            "window": { "heightPercent": "100.0", "widthPercent": "70.5" },
+            "autoClicker": { "cps": "25" },
+            "profiles": {
+                "Default": {
+                    "name": "Default",
+                    "textExpander": { "enabled": 1, "items": [] },
+                    "autoClicker": { "cps": "25" }
+                }
+            }
+        }"#;
+        let cfg = AppConfig::load_from_str(raw).expect("load_from_str");
+        assert_eq!(cfg.active_tab, "systemTools");
+        assert!((cfg.window.height_percent - 100.0).abs() < 0.01);
+        assert!((cfg.window.width_percent - 70.5).abs() < 0.01);
+        assert_eq!(cfg.auto_clicker.cps, 25);
+    }
+
+    #[test]
+    fn profile_switch_resets_omitted_sections() {
+        let mut cfg = AppConfig::default();
+        cfg.text_expander.items.push(TextExpanderItem {
+            id: "te-1".into(),
+            input: "btw".into(),
+            output: "by the way".into(),
+            multiline: Value::from(0),
+            enabled: Value::from(1),
+            forced_all_profiles: Value::from(0),
+            extra: Map::new(),
+        });
+        cfg.save_active_profile_to_map();
+        cfg.profiles.insert(
+            "Minimal".into(),
+            serde_json::json!({ "name": "Minimal" }),
+        );
+        assert!(cfg.switch_profile("Minimal"));
+        assert!(
+            cfg.text_expander.items.is_empty(),
+            "omitted section must reset instead of leaking previous profile items"
+        );
+    }
+
+    #[test]
+    fn unforcing_forced_item_clears_across_profiles() {
+        let mut cfg = AppConfig::default();
+        cfg.text_expander.items.push(TextExpanderItem {
+            id: "te-f".into(),
+            input: "sig".into(),
+            output: "regards".into(),
+            multiline: Value::from(0),
+            enabled: Value::from(1),
+            forced_all_profiles: Value::from(1),
+            extra: Map::new(),
+        });
+        cfg.set_item_forced("textExpander", "te-f", true);
+        cfg.save_active_profile_to_map();
+        let _ = cfg
+            .create_profile("Work", "code.exe", false, true, true)
+            .expect("create Work");
+        assert!(cfg.forced_item_states.contains_key("te-f"));
+
+        cfg.set_item_forced("textExpander", "te-f", false);
+        assert!(!cfg.forced_item_states.contains_key("te-f"));
+        assert!(cfg.switch_profile("Default"));
+        let it = cfg
+            .text_expander
+            .items
+            .iter()
+            .find(|i| i.id == "te-f")
+            .unwrap();
+        assert!(!it.is_forced());
+    }
+
+    #[test]
+    fn update_profile_settings_renames_non_default_and_protects_default() {
+        let mut cfg = AppConfig::default();
+        let mut def_settings = cfg.profile_settings("Default");
+        def_settings.name = "RenamedDefault".into();
+        let def_key = cfg.update_profile_settings("Default", &def_settings);
+        assert_eq!(def_key, "Default");
+        assert!(cfg.profiles.contains_key("Default"));
+
+        let created = cfg
+            .create_profile("Browser", "chrome.exe", false, true, true)
+            .expect("create Browser");
+        let mut st = cfg.profile_settings(&created);
+        st.name = "WebBrowser".into();
+        let new_key = cfg.update_profile_settings(&created, &st);
+        assert_eq!(new_key, "WebBrowser");
+        assert_eq!(cfg.active_profile, "WebBrowser");
+        assert!(cfg.profiles.contains_key("WebBrowser"));
+        assert!(!cfg.profiles.contains_key(&created));
     }
 }

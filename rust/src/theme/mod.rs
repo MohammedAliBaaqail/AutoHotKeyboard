@@ -41,7 +41,7 @@ impl NeuTheme {
     pub fn from_config(cfg: &ThemeConfig) -> Self {
         let bg = parse_hex(&cfg.bg_color).unwrap_or(Color32::from_rgb(0xE8, 0xDF, 0xD5));
         let accent = parse_hex(&cfg.accent_color).unwrap_or(Color32::from_rgb(0xD9, 0x77, 0x06));
-        let radius = (cfg.radius as f32).clamp(0.0, 30.0);
+        let radius = (cfg.radius as f32).clamp(0.0, 60.0);
         let distance = (cfg.distance as f32).clamp(1.0, 10.0);
         let blur = (cfg.blur as f32).clamp(0.0, 25.0);
         let light_intensity = cfg.light_intensity.min(100);
@@ -441,5 +441,19 @@ mod tests {
             assert!(parse_hex(p.bg_color).is_some(), "bad bg in {}", p.id);
             assert!(parse_hex(p.accent_color).is_some(), "bad accent in {}", p.id);
         }
+    }
+
+    #[test]
+    fn theme_radius_supports_up_to_60() {
+        for r in [34_u8, 38, 42, 60] {
+            let mut tc = crate::config::ThemeConfig::default();
+            tc.radius = r;
+            let th = NeuTheme::from_config(&tc);
+            assert!((th.radius_card - r as f32).abs() < 0.01, "expected radius {r}, got {}", th.radius_card);
+        }
+        let mut over = crate::config::ThemeConfig::default();
+        over.radius = 99;
+        let th = NeuTheme::from_config(&over);
+        assert!((th.radius_card - 60.0).abs() < 0.01);
     }
 }
