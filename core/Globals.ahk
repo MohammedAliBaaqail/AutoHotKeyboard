@@ -2,6 +2,16 @@
 global APP_NAME := "AutoHotKeyboard"
 global DEFAULT_WINDOW_WIDTH_PCT := 70   ; Default 70% of screen work area
 global DEFAULT_WINDOW_HEIGHT_PCT := 75  ; Default 75% of screen work area
+global g_StartMinimized := HasMinimizedArg()
+
+HasMinimizedArg() {
+    for _, arg in A_Args {
+        if (arg = "--minimized") {
+            return true
+        }
+    }
+    return false
+}
 
 ; Determine writable configuration and data directory (supports both portable and installed modes)
 ResolveDataPaths(&cfgFile, &logFile) {

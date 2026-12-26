@@ -45,7 +45,7 @@ ToggleStartupFromTray() {
         try tray.Uncheck("Start with Windows")
     } else {
         targetExe := A_IsCompiled ? A_ScriptFullPath : A_AhkPath
-        args := A_IsCompiled ? "" : ('"' . A_ScriptFullPath . '"')
+        args := A_IsCompiled ? "--minimized" : ('"' . A_ScriptFullPath . '" --minimized')
         try FileCreateShortcut(targetExe, lnk, A_ScriptDir, args, "AutoHotKeyboard", A_ScriptDir . "\app-icon.ico")
         try tray.Check("Start with Windows")
     }
@@ -68,7 +68,8 @@ OpenDebugLog() {
     global LOG_FILE
     logPath := (LOG_FILE != "") ? LOG_FILE : (A_ScriptDir . "\debug.log")
     if (!FileExist(logPath)) {
-        try FileAppend(FormatTime(, "yyyy-MM-dd HH:mm:ss") . " [AutoHotKeyboard] Log file initialized.`n", logPath, "UTF-8")
+        try FileAppend(FormatTime(, "yyyy-MM-dd HH:mm:ss") . " [AutoHotKeyboard] Log file initialized.`n", logPath,
+        "UTF-8")
     }
     try Run('notepad.exe "' . logPath . '"')
 }
@@ -92,4 +93,3 @@ ToggleEngineFromTray() {
         }
     }
 }
-

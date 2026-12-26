@@ -168,7 +168,8 @@ MinimizeToTray() {
 }
 
 ShowMainWindow() {
-    global g_MainGui, g_Wvc
+    global g_MainGui, g_Wvc, g_StartMinimized
+    g_StartMinimized := false
     if (IsSet(g_MainGui) && g_MainGui && g_MainGui.Hwnd) {
         g_MainGui.Show()
         g_MainGui.Restore()
@@ -348,8 +349,10 @@ InitWebView2() {
         g_Wv.Navigate(htmlUri)
         LogMessage("WebView2 successfully initialized and navigated to: " . htmlUri)
 
-        ; Now that WebView2 is initialized and bound, display the window smoothly
-        g_MainGui.Show()
+        ; Now that WebView2 is initialized and bound, display the window smoothly (unless started minimized)
+        if (!g_StartMinimized) {
+            g_MainGui.Show()
+        }
         ApplyWebViewBounds()
 
         ; Multi-stage watchdog: ensure webview is sized and visible even under heavy startup load
@@ -403,14 +406,14 @@ ApplyWebViewBounds() {
 }
 
 EnsureWebViewReady() {
-    global g_Wvc, g_Wv, g_MainGui
+    global g_Wvc, g_Wv, g_MainGui, g_StartMinimized
     try {
         if (IsSet(g_Wvc) && g_Wvc) {
             g_Wvc.IsVisible := true
             ApplyWebViewBounds()
             g_Wvc.NotifyParentWindowPositionChanged()
         }
-        if (IsSet(g_MainGui) && g_MainGui && g_MainGui.Hwnd) {
+        if (!g_StartMinimized && IsSet(g_MainGui) && g_MainGui && g_MainGui.Hwnd) {
             g_MainGui.Show()
         }
         SendInitialStateToWeb()
@@ -418,7 +421,7 @@ EnsureWebViewReady() {
 }
 
 OnNavigationCompletedInternal(handlerPtr, senderPtr, argsPtr) {
-    global g_Wvc, g_Wv, g_MainGui
+    global g_Wvc, g_Wv, g_MainGui, g_StartMinimized
     try {
         if (IsSet(g_Wvc) && g_Wvc) {
             g_Wvc.IsVisible := true
@@ -426,7 +429,7 @@ OnNavigationCompletedInternal(handlerPtr, senderPtr, argsPtr) {
             g_Wvc.NotifyParentWindowPositionChanged()
         }
     }
-    if (IsSet(g_MainGui) && g_MainGui && g_MainGui.Hwnd) {
+    if (!g_StartMinimized && IsSet(g_MainGui) && g_MainGui && g_MainGui.Hwnd) {
         g_MainGui.Show()
     }
     SendInitialStateToWeb()
@@ -503,4 +506,3 @@ OnExitSizeMove(wParam, lParam, msg, hwnd) {
 SaveWindowSizeDebounced() {
     SaveConfigToFile()
 }
-
