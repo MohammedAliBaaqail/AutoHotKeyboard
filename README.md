@@ -1,140 +1,137 @@
 # AutoHotKeyboard
 
-AutoHotKeyboard is an advanced Windows automation suite and desktop productivity utility. It combines **AutoHotkey v2** as the low-level automation engine with **Microsoft Edge WebView2** for a hardware-accelerated, tactile Neumorphic (Soft UI) interface.
+AutoHotKeyboard is a Windows automation suite and productivity utility written in **pure Rust**. A native `WH_KEYBOARD_LL` / `WH_MOUSE_LL` engine runs all automations, and an `egui`/`eframe` GPU-rendered tactile **Neumorphic (Soft UI)** interface sits on top — no AutoHotkey, no WebView2, no browser runtime.
 
+Everything ships as a single portable executable: [`rust/bin/autohotkeyboard.exe`](rust/bin/autohotkeyboard.exe).
 
+---
+
+## Highlights
+
+* **Pure Rust, zero runtime dependencies** – native Win32 hooks, `SendInput`, WASAPI, GDI and system tray. No AutoHotkey or WebView2 install required.
+* **Pixel-accurate Neumorphism** – analytic-SDF inset shadows and dual GPU outset shadows, 91 curated presets, custom presets, and live sliders for radius, distance, light/dark shadow and blur.
+* **Per-application profiles** – auto-switch on **window focus** or **mouse hover**, with a cursor-monitor OSD, lockable profile, and right-click context menu.
+* **Lossless `config.json`** – every setting survives round-trips; unknown keys are preserved.
+* **Lives in the system tray** – closing the window hides it; automations keep running.
+
+![Overview](docs/screenshots/overview.png)
 
 ---
 
 ## Application Profiles
 
-The top ribbon bar provides application-specific profile management:
+* **Automatic Context Switching** – activate profiles on **Window Focus** or **Mouse Hover**, or set to **Fully Off**. Hover detection uses kernel `WindowFromPoint` with UWP unwrapping and treats the taskbar/desktop as `Default`.
+* **Per-Profile Automation** – isolate hotkeys, macros and snippets to specific apps or games.
+* **Create / Configure Profile** pages with a live running-windows picker and real `.exe` icons.
+* **Force Across All Profiles** – any item can be pinned to run in every profile.
+* **Profile OSD** – a Neumorphic toast on the monitor under your cursor when the profile changes.
 
-* **Automatic Context Switching**: Automatically activate scripts based on **Window Focus** or **Mouse Hover** over target application windows, or set to **Fully Off** for manual switching.
-* **Per-Profile Automation**: Isolate hotkeys, macros, and text snippets to specific applications or games.
-* **Cross-Profile Sharing**: Right-click any profile to copy and paste its active scripts into another profile.
-* **Universal Script Forcing**: Right-click any script or toggle to force it to run globally across all profiles simultaneously with a single status indicator.
-
+![Profiles](docs/screenshots/profiles.png)
 ![Application Profile Settings](docs/screenshots/profile-settings.png)
 
 ---
 
-## Script Categories
+## Modules
 
-### 1. Text Expander
-Instant snippet expansion that triggers immediately upon typing the final character anywhere in Windows. Supports multiline formatting for signatures, email templates, and code blocks without clearing the clipboard.
+### Text Expander
+Type a trigger anywhere in Windows and it expands instantly (Unicode-safe, multiline supported).
 
 ![Text Expander](docs/screenshots/text-expander.png)
 
----
-
-### 2. Key Remapper
-Remaps single keys and key combinations at the Windows low-level keyboard hook layer. Allows reassigning navigation keys, function keys, and custom modifiers with zero input latency.
+### Key Remapper
+Low-level remapping of keys and combos, including modifier remaps (e.g. `CapsLock → Ctrl`), `MuteAudio`, and live hotkey recording.
 
 ![Key Remapper](docs/screenshots/key-remapper.png)
 
----
-
-### 3. System Tools
-A centralized collection of window management and screen productivity utilities:
-* **Precision Color Picker**: 60 FPS magnifying loupe following the mouse cursor with live multi-format conversion (HEX, RGB, HSL, HSV, CMYK).
-* **Screen OCR (Text Grabber)**: Instant selection marquee to extract text from any screen area directly to clipboard.
-* **Window Controls**: Always-on-Top toggle, window shading (collapse window up into its title bar), center window, boss key hide, and transparency wheel.
-* **Quick PC Sleep Timer**: Countdown sleep and hibernation timer with Esc cancel hook.
-* **Audio Controls**: Per-app volume adjustment and instant mute hotkeys.
+### System Tools
+* **Window controls** – Always-on-Top, center window, boss key, ghost (click-through), window shade, borderless fullscreen.
+* **Wheel controls** – `Win+Wheel` transparency, `Alt+Wheel` per-app volume, taskbar wheel to switch virtual desktops.
+* **Audio** – per-app mute/volume via WASAPI, master mute.
+* **Text Transformer** – UPPER / lower / Title / clean plain text on the selection.
+* **Color Picker** – magnifier loupe with HEX / RGB / RGBA / HSL / HSV / CMYK output.
+* **Screen OCR** – drag a region and copy its text using the built-in Windows OCR engine.
+* **Sleep / Hibernate** – optional cancellable countdown (cancel with `Esc`).
 
 ![System Tools](docs/screenshots/system-tools.png)
 
----
-
-### 4. Gestures & Corners
-Cursor-driven productivity shortcuts that do not require keyboard input:
-* **Screen Hot Corners**: Dwell cursor in any display corner to trigger custom actions.
-* **Mouse Stroke Gestures**: Hold a trigger button (e.g., Middle Mouse Button) and draw directional strokes (Up, Down, Left, Right, Diagonals) to navigate tabs or manage windows.
-* **Rocker Gestures**: Instant actions triggered by clicking Left and Right mouse buttons in sequence.
-* **Taskbar Wheel Hopping**: Scroll the mouse wheel over the Windows taskbar to cycle virtual desktops.
+### Gestures & Corners
+* **Screen Hot Corners** – per-monitor, DPI-aware dwell triggers.
+* **Mouse Stroke Gestures** – 8-direction strokes on a configurable trigger button; short strokes replay the normal click.
+* **Wheel & Rocker Gestures** – trigger + wheel for volume/tabs; left+right button rockers.
 
 ![Gestures & Corners](docs/screenshots/gestures-corners.png)
 
----
-
-### 5. Radial Menu
-A modern 8-slice circular wheel menu accessible via global hotkey:
-* **Interactive Configuration**: Live diameter slider (140px to 260px) and instant visual preview.
-* **Slice Remapping**: Assign actions such as Screen OCR, Color Picker, Always-on-Top, Task View, and Media controls to individual slices.
-* **Fast Selection**: Flick the mouse in the direction of any slice to execute without navigating menus.
+### Radial Menu
+A 4- or 8-slice pie wheel opened by a mouse button or hotkey, themed to your Neumorphic colors. Hover to highlight, release to run; `WASD/QEZC` also select, `Esc` cancels.
 
 ![Radial Menu](docs/screenshots/radial-menu.png)
 
----
-
-### 6. App Launcher
-Launch applications, documents, shell scripts, or URLs through two trigger modes:
-* **String Triggers**: Type a short prefix in any text field (e.g., `@calc` for Calculator, `@gh` for GitHub).
-* **Keyboard Hotkeys**: Trigger directly with global shortcut combinations.
-* Includes a built-in file browser to locate executables and shortcuts.
+### App Launcher
+Launch apps, files, folders or URLs by typed trigger (`@calc`) or global hotkey, with a native file browser.
 
 ![App Launcher](docs/screenshots/app-launcher.png)
 
----
-
-### 7. Folder Creator
-Automates batch directory scaffold creation. Define folder structures and generate complex directory hierarchies across your file system with a single click.
+### Folder Creator
+Scaffold folder trees with `{Name}`, `{YYYY}`, `{MM}`, `{DD}`, `{Date}`, `{Time}` tokens and numeric sequences like `Chapter [1-10]` or `Episode [01-12]`, plus seed files.
 
 ![Folder Creator](docs/screenshots/folder-creator.png)
 
----
-
-### 8. Auto Clicker
-High-frequency automated mouse clicking engine:
-* **Adjustable Speed**: Dial click rates from 1 to 60 Clicks Per Second (CPS).
-* **Click Modes**: Left, Right, or Middle mouse button in Single or Double click modes.
-* **Global Hotkey**: Toggle clicking on and off with acoustic feedback.
+### Auto Clicker
+1–60 CPS, left/right/middle, single/double, optional click limit, global hotkey, `Esc` to stop.
 
 ![Auto Clicker](docs/screenshots/auto-clicker.png)
 
----
-
-### 9. Macro Recorder
-Records sequential keyboard inputs and plays them back on demand:
-* **Configurable Timing**: Use standard fixed delays or preserve real-time user keystroke intervals.
-* **Playback Modes**: Execute once or loop continuously until cancelled.
-* **Trigger Binding**: Trigger macros via custom global hotkeys.
+### Macro Recorder
+Record keyboard sequences live, fixed or real-time delays, and play back **Once**, **Hold** or **Toggle**.
 
 ![Macro Recorder](docs/screenshots/macro-recorder.png)
+
+### Screen Scanner
+Watch the screen for a **pixel**, **point** or **image** and fire a click, key, macro, App Launcher item or system action on appear/disappear with once/debounce/continuous rules.
 
 ---
 
 ## Neumorphic Theme Customizer
 
-The tactile Neumorphic (Soft UI) interface is fully customizable in real time:
-* **Curated Presets**: Soft Clay, Obsidian Dark, Warm Sand, Retro Sharp, Cyber Violet, Sage Mint, and Arctic Frost.
-* **Dynamic Sliders**: Granular control over corner radius, elevation distance, blur radius, light shadow intensity, and dark shadow depth.
-* **Color Selection**: Custom background surface and accent primary colors with automatic text contrast optimization.
+* **91 curated presets** plus saveable custom presets.
+* **Sliders** for corner radius, distance, light shadow, dark shadow and blur.
+* **Custom background and accent colors** with automatic WCAG-AA text contrast.
 
 ![Neumorphic Theme Customizer](docs/screenshots/theme-customizer.png)
 
 ---
 
-## Installation & Binaries
+## Installation
 
-### Precompiled Releases
-Prebuilt binaries are available in the repository root:
-* **Standalone Portable Executable**: `AutoHotKeyboard.exe` (1.53 MB)
-* **Windows Setup Installer**: `AutoHotKeyboard_Setup.exe` (2.78 MB)
+### Prebuilt binary
+Download or clone the repo and run `rust/bin/autohotkeyboard.exe` (Windows 10 / 11, x64). Settings are stored in `config.json` next to the app (created from `config.example.json` on first run).
 
-### Running from Source
-1. Ensure **Windows 10 / 11** with Edge WebView2 runtime is installed.
-2. Install **AutoHotkey v2** from [autohotkey.com](https://www.autohotkey.com/v2/).
-3. Run the application:
-   ```powershell
-   & "C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe" "main.ahk"
-   ```
+### Build from source
+Requires the [Rust toolchain](https://rustup.rs/) (stable, MSVC).
 
-### Building Release Binaries
-Compile the standalone executable and Inno Setup installer:
 ```powershell
-.\build.ps1
+cd rust
+cargo test
+cargo build --release
+# output: target\release\autohotkeyboard.exe
+```
+
+> Tip: set `CARGO_TARGET_DIR` to a folder on a fast local drive to keep build artifacts out of the repo.
+
+---
+
+## Project Layout
+
+```
+rust/
+├── Cargo.toml
+├── assets/            # embedded font + app icon
+├── bin/               # prebuilt autohotkeyboard.exe
+└── src/
+    ├── config.rs      # lossless config.json model + profile sync
+    ├── theme/         # Neumorphic engine (shadows, presets, widgets)
+    ├── engine/        # hooks, tray/OSD, window monitor, system tools, radial menu, scanner
+    └── ui/            # egui tabs and modals
 ```
 
 ---
